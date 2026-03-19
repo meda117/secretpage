@@ -799,7 +799,7 @@ const PortfolioLanding = ({ isDarkMode, toggleTheme }) => {
                     </a>
 
                     {/* أيقونات السوشيال ميديا والاتصال المباشر */}
-                    <div className="flex items-center gap-4">
+                    <div className="flex items-center gap-4">z
                         <a href="https://www.facebook.com/share/1B8DLwtF2g/" target="_blank" rel="noreferrer" className={`w-12 h-12 rounded-full flex items-center justify-center transition-all hover:-translate-y-1 hover:shadow-[0_0_20px_rgba(59,130,246,0.4)] ${isDarkMode ? 'bg-white/5 hover:bg-blue-600 text-gray-400 hover:text-white' : 'bg-black/5 hover:bg-blue-600 text-gray-600 hover:text-white'}`} title="فيسبوك">
                             <svg viewBox="0 0 24 24" width="22" height="22" stroke="currentColor" strokeWidth="2" fill="none" strokeLinecap="round" strokeLinejoin="round"><path d="M18 2h-3a5 5 0 0 0-5 5v3H7v4h3v8h4v-8h3l1-4h-4V7a1 1 0 0 1 1-1h3z"></path></svg>
                         </a>
