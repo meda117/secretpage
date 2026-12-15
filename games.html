@@ -16,11 +16,22 @@
     <!-- Lucide Icons -->
     <script src="https://unpkg.com/lucide@latest"></script>
 
-    <!-- Firebase SDKs (ES Modules for standard compatibility) -->
+    <!-- Firebase SDKs (ES Modules with App Check) -->
     <script type="module">
-        import { initializeApp } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js";
-        import { getFirestore, doc, getDoc, setDoc, updateDoc, onSnapshot } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore.js";
-        import { getAuth, signInAnonymously, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js";
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.0/firebase-app.js";
+        import { getFirestore, doc, getDoc, setDoc, updateDoc, onSnapshot } from "https://www.gstatic.com/firebasejs/11.6.0/firebase-firestore.js";
+        import { getAuth, signInAnonymously, setPersistence, inMemoryPersistence } from "https://www.gstatic.com/firebasejs/11.6.0/firebase-auth.js";
+        import { initializeAppCheck, ReCaptchaV3Provider } from "https://www.gstatic.com/firebasejs/11.6.0/firebase-app-check.js";
+
+        // Strict HTML sanitizer to prevent Stored XSS
+        window.escapeHtml = function(str) {
+            return String(str ?? '')
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
+        };
 
         // إعدادات فايربيز الخاصة بك
         const firebaseConfig = {
@@ -33,13 +44,23 @@
         };
 
         const app = initializeApp(firebaseConfig);
+        try {
+            initializeAppCheck(app, {
+                provider: new ReCaptchaV3Provider('6LdNhIssAAAAAGfrlyJhg297c4YLw8Z4r8cFo-gV'),
+                isTokenAutoRefreshEnabled: true
+            });
+        } catch (e) {}
+
         window.db = getFirestore(app);
         const auth = getAuth(app);
 
         // إنشاء أو استرجاع Device ID فريد لكل جهاز
         let localDeviceId = localStorage.getItem('secret_games_device_id');
         if (!localDeviceId) {
-            localDeviceId = 'dev_' + Date.now().toString(36) + Math.random().toString(36).substr(2, 5);
+            const randBytes = new Uint8Array(8);
+            crypto.getRandomValues(randBytes);
+            const randHex = Array.from(randBytes, b => b.toString(16).padStart(2, '0')).join('');
+            localDeviceId = 'dev_' + randHex;
             localStorage.setItem('secret_games_device_id', localDeviceId);
         }
         window.deviceId = localDeviceId;
@@ -54,14 +75,31 @@
         window.firebaseUpdateDoc = updateDoc;
         window.firebaseOnSnapshot = onSnapshot;
 
+        function hasValidUnlockSession(memoryId) {
+            try {
+                const raw = sessionStorage.getItem(`sp_unlocked_${memoryId}`) || localStorage.getItem(`sp_unlocked_${memoryId}`);
+                if (!raw) return false;
+                const parsed = JSON.parse(raw);
+                // Valid for 4 hours since unlocking the parent memory page
+                return parsed && typeof parsed.ts === 'number' && (Date.now() - parsed.ts) < 4 * 60 * 60 * 1000;
+            } catch {
+                return false;
+            }
+        }
+
         async function init() {
-            if (!window.memoryId) {
+            if (!window.memoryId || !/^[A-Za-z0-9_-]{6,64}$/.test(window.memoryId)) {
                 showError("عفواً، لم يتم العثور على رابط صالح.");
                 return;
             }
 
+            if (!hasValidUnlockSession(window.memoryId)) {
+                showError("يرجى فتح صفحة الذكرى أولاً وإدخال كلمة المرور ثم الدخول لصالة الألعاب من داخلها 🔒");
+                return;
+            }
+
             try {
-                // انتظار نجاح تسجيل الدخول المجهول قبل أي قراءة من الداتا بيز
+                await setPersistence(auth, inMemoryPersistence);
                 await signInAnonymously(auth);
                 
                 const docRef = doc(window.db, "memories", window.memoryId);
@@ -478,7 +516,8 @@
             }
 
             function formatQuestion(qText, targetName, targetGender) {
-                let txt = qText.replace(/\[name\]/g, `<span class="text-[var(--guess-theme)] underline decoration-wavy decoration-[var(--guess-theme)] underline-offset-4">${targetName}</span>`);
+                const safeName = window.escapeHtml(targetName);
+                let txt = qText.replace(/\[name\]/g, `<span class="text-[var(--guess-theme)] underline decoration-wavy decoration-[var(--guess-theme)] underline-offset-4">${safeName}</span>`);
                 
                 if (targetGender === 'boy') {
                     txt = txt.replace(/\[v_love_ha\]/g, 'بيحبها')
@@ -542,7 +581,7 @@
                                 <div class="absolute top-0 right-0 w-32 h-32 bg-white/5 rounded-full blur-2xl"></div>
                                 <div class="mb-6 relative z-10">
                                     <label class="text-xs font-bold opacity-70 mb-2 block text-yellow-400">اسمك إيه؟</label>
-                                    <input id="my-name" type="text" value="${me.name}" class="w-full bg-black/50 border border-white/10 p-4 rounded-xl text-center font-bold text-white outline-none focus:border-yellow-500 transition shadow-inner text-lg" placeholder="اكتب اسمك..." ${me.ready ? 'disabled' : ''} />
+                                    <input id="my-name" type="text" maxlength="40" value="${window.escapeHtml(me.name)}" class="w-full bg-black/50 border border-white/10 p-4 rounded-xl text-center font-bold text-white outline-none focus:border-yellow-500 transition shadow-inner text-lg" placeholder="اكتب اسمك..." ${me.ready ? 'disabled' : ''} />
                                 </div>
                                 
                                 <div class="flex gap-4 mb-6 relative z-10">
@@ -576,7 +615,7 @@
                                         ${!other.id ? '⏳' : (other.gender==='boy'?'👦🏻':other.gender==='girl'?'👩🏻':'👤')}
                                     </div>
                                     <div>
-                                        <p class="font-bold text-white text-base">${!other.id ? 'الطرف التاني' : (other.name || 'مجهول')}</p>
+                                        <p class="font-bold text-white text-base">${!other.id ? 'الطرف التاني' : (window.escapeHtml(other.name) || 'مجهول')}</p>
                                         <p class="text-xs ${other.ready ? 'text-green-400 font-bold' : 'text-gray-400'}">${!other.id ? 'لسه مدخلش الغرفة...' : other.ready ? 'جاهز للعب!' : 'بيجهز نفسه...'}</p>
                                     </div>
                                 </div>
@@ -594,7 +633,7 @@
 
                     if (!me.ready) {
                         document.getElementById('ready-btn').onclick = async () => {
-                            const name = document.getElementById('my-name').value.trim();
+                            const name = document.getElementById('my-name').value.trim().slice(0, 40);
                             if(!name || !currentSelectedGender) return alert('لازم تكتب اسمك وتختار نوعك!');
                             
                             const updateObj = {
@@ -662,7 +701,7 @@
                         setTimeout(() => document.getElementById('ans-input')?.focus(), 300);
 
                         document.getElementById('submit-ans').onclick = async () => {
-                            const val = document.getElementById('ans-input').value.trim();
+                            const val = document.getElementById('ans-input').value.trim().slice(0, 150);
                             if(!val) return;
                             
                             const updateObj = {
@@ -699,7 +738,7 @@
                                 <h3 class="text-3xl font-black font-alexandria text-white mb-4 drop-shadow-md">إجابتك في الحفظ والصون 🔒</h3>
                                 <div class="bg-black/30 p-4 rounded-xl border border-white/10 flex items-center gap-3">
                                     <i data-lucide="loader-2" class="w-5 h-5 text-yellow-500 animate-spin"></i>
-                                    <p class="text-gray-300 font-bold">مستنيين <span class="text-yellow-400">${other.name}</span> يخلص...</p>
+                                    <p class="text-gray-300 font-bold">مستنيين <span class="text-yellow-400">${window.escapeHtml(other.name)}</span> يخلص...</p>
                                 </div>
                             </div>
                         `;
@@ -756,7 +795,7 @@
                         setTimeout(() => document.getElementById('guess-input')?.focus(), 300);
 
                         document.getElementById('submit-guess').onclick = async () => {
-                            const val = document.getElementById('guess-input').value.trim();
+                            const val = document.getElementById('guess-input').value.trim().slice(0, 150);
                             if(!val) return;
                             
                             const realOtherAns = other.answers[q.id];
@@ -797,7 +836,7 @@
                                     <div class="absolute inset-0 bg-purple-500/10 rounded-full animate-ping"></div>
                                     <i data-lucide="eye" class="w-12 h-12 relative z-10 animate-pulse"></i>
                                 </div>
-                                <h3 class="text-3xl font-black font-alexandria text-white mb-4 drop-shadow-md">في انتظار ${other.name}...</h3>
+                                <h3 class="text-3xl font-black font-alexandria text-white mb-4 drop-shadow-md">في انتظار ${window.escapeHtml(other.name)}...</h3>
                                 <div class="bg-black/30 p-4 rounded-xl border border-white/10 flex items-center justify-center gap-3 w-full max-w-xs mx-auto">
                                     <i data-lucide="loader-2" class="w-5 h-5 text-yellow-500 animate-spin"></i>
                                     <p class="text-gray-300 font-bold">بيفكر في إجابته...</p>
@@ -817,13 +856,16 @@
                     let winDesc = "";
                     let winnerColor = "";
 
+                    const safeP1Name = window.escapeHtml(roomState.p1.name);
+                    const safeP2Name = window.escapeHtml(roomState.p2.name);
+
                     if (p1Percent > p2Percent) {
-                        winnerText = `🏆 ${roomState.p1.name} الفائز!`;
-                        winDesc = `<span class="text-blue-400 font-bold">${roomState.p1.name}</span> طلع عاجن <span class="text-purple-400 font-bold">${roomState.p2.name}</span> وخابزه أكتر! 🎉`;
+                        winnerText = `🏆 ${safeP1Name} الفائز!`;
+                        winDesc = `<span class="text-blue-400 font-bold">${safeP1Name}</span> طلع عاجن <span class="text-purple-400 font-bold">${safeP2Name}</span> وخابزه أكتر! 🎉`;
                         winnerColor = "from-blue-600 to-blue-400";
                     } else if (p2Percent > p1Percent) {
-                        winnerText = `🏆 ${roomState.p2.name} الفائز!`;
-                        winDesc = `<span class="text-purple-400 font-bold">${roomState.p2.name}</span> طلعت عاجنة <span class="text-blue-400 font-bold">${roomState.p1.name}</span> وخابزاه أكتر! 🎉`;
+                        winnerText = `🏆 ${safeP2Name} الفائز!`;
+                        winDesc = `<span class="text-purple-400 font-bold">${safeP2Name}</span> طلعت عاجنة <span class="text-blue-400 font-bold">${safeP1Name}</span> وخابزاه أكتر! 🎉`;
                         winnerColor = "from-purple-600 to-pink-500";
                     } else {
                         winnerText = "🤝 تعادل أسطوري!";
@@ -852,20 +894,20 @@
                                     <!-- تقييم اللاعب الأول -->
                                     <div class="bg-black/50 p-5 rounded-2xl border-l-4 ${p1Match ? 'border-l-green-500 shadow-[inset_0_0_20px_rgba(34,197,94,0.05)]' : 'border-l-red-500 shadow-[inset_0_0_20px_rgba(239,68,68,0.05)]'} relative">
                                         <div class="absolute top-3 left-3 text-2xl">${p1Match ? '✅' : '❌'}</div>
-                                        <div class="text-gray-400 mb-3 text-xs font-bold"><span class="text-blue-400">${roomState.p1.name}</span> خمن:</div>
-                                        <div class="font-bold text-white text-lg mb-2">"${p1Guess}"</div>
+                                        <div class="text-gray-400 mb-3 text-xs font-bold"><span class="text-blue-400">${safeP1Name}</span> خمن:</div>
+                                        <div class="font-bold text-white text-lg mb-2">"${window.escapeHtml(p1Guess)}"</div>
                                         <div class="opacity-70 text-xs bg-white/5 p-2.5 rounded-xl mt-3 flex items-center gap-2">
-                                            <i data-lucide="info" class="w-4 h-4"></i> الحقيقة: <span class="font-bold text-white">"${p2Real}"</span>
+                                            <i data-lucide="info" class="w-4 h-4"></i> الحقيقة: <span class="font-bold text-white">"${window.escapeHtml(p2Real)}"</span>
                                         </div>
                                     </div>
                                     
                                     <!-- تقييم اللاعب الثاني -->
                                     <div class="bg-black/50 p-5 rounded-2xl border-l-4 ${p2Match ? 'border-l-green-500 shadow-[inset_0_0_20px_rgba(34,197,94,0.05)]' : 'border-l-red-500 shadow-[inset_0_0_20px_rgba(239,68,68,0.05)]'} relative">
                                         <div class="absolute top-3 left-3 text-2xl">${p2Match ? '✅' : '❌'}</div>
-                                        <div class="text-gray-400 mb-3 text-xs font-bold"><span class="text-purple-400">${roomState.p2.name}</span> خمن:</div>
-                                        <div class="font-bold text-white text-lg mb-2">"${p2Guess}"</div>
+                                        <div class="text-gray-400 mb-3 text-xs font-bold"><span class="text-purple-400">${safeP2Name}</span> خمن:</div>
+                                        <div class="font-bold text-white text-lg mb-2">"${window.escapeHtml(p2Guess)}"</div>
                                         <div class="opacity-70 text-xs bg-white/5 p-2.5 rounded-xl mt-3 flex items-center gap-2">
-                                            <i data-lucide="info" class="w-4 h-4"></i> الحقيقة: <span class="font-bold text-white">"${p1Real}"</span>
+                                            <i data-lucide="info" class="w-4 h-4"></i> الحقيقة: <span class="font-bold text-white">"${window.escapeHtml(p1Real)}"</span>
                                         </div>
                                     </div>
                                 </div>
@@ -893,7 +935,7 @@
                                         <div class="w-24 h-24 md:w-32 md:h-32 rounded-full border-8 ${p1Percent > p2Percent ? 'border-yellow-400 shadow-[0_0_40px_rgba(250,204,21,0.6)] scale-110 z-20' : 'border-blue-500/30'} flex items-center justify-center text-3xl md:text-4xl font-black text-white bg-black/90 mb-4 transition-transform backdrop-blur-sm">
                                             ${p1Percent}%
                                         </div>
-                                        <span class="font-black text-xl text-blue-400 bg-blue-500/10 px-4 py-1 rounded-full border border-blue-500/20">${roomState.p1.name}</span>
+                                        <span class="font-black text-xl text-blue-400 bg-blue-500/10 px-4 py-1 rounded-full border border-blue-500/20">${safeP1Name}</span>
                                     </div>
                                     
                                     <div class="text-5xl opacity-20 font-black italic pb-12">VS</div>
@@ -902,7 +944,7 @@
                                         <div class="w-24 h-24 md:w-32 md:h-32 rounded-full border-8 ${p2Percent > p1Percent ? 'border-yellow-400 shadow-[0_0_40px_rgba(250,204,21,0.6)] scale-110 z-20' : 'border-purple-500/30'} flex items-center justify-center text-3xl md:text-4xl font-black text-white bg-black/90 mb-4 transition-transform backdrop-blur-sm">
                                             ${p2Percent}%
                                         </div>
-                                        <span class="font-black text-xl text-purple-400 bg-purple-500/10 px-4 py-1 rounded-full border border-purple-500/20">${roomState.p2.name}</span>
+                                        <span class="font-black text-xl text-purple-400 bg-purple-500/10 px-4 py-1 rounded-full border border-purple-500/20">${safeP2Name}</span>
                                     </div>
                                 </div>
                             </div>
@@ -967,11 +1009,11 @@
                         <div class="space-y-4 text-sm text-right bg-black/60 p-6 rounded-3xl border border-white/10 mb-10 relative z-10 shadow-inner">
                             <div>
                                 <span class="opacity-50 block text-[10px] uppercase tracking-widest mb-2 font-bold">إجابتك (تخمينك):</span>
-                                <span class="font-black text-white text-xl block bg-white/5 p-3 rounded-xl border border-white/5 line-through decoration-red-500/50 decoration-2">${guess}</span>
+                                <span class="font-black text-white text-xl block bg-white/5 p-3 rounded-xl border border-white/5 line-through decoration-red-500/50 decoration-2">${window.escapeHtml(guess)}</span>
                             </div>
                             <div class="pt-2">
-                                <span class="opacity-50 block text-[10px] uppercase tracking-widest mb-2 font-bold">إجابة <span class="text-purple-400">${targetName}</span> الحقيقية:</span>
-                                <span class="font-black ${isMatch ? 'text-green-400' : 'text-red-400'} text-xl block bg-${isMatch ? 'green' : 'red'}-500/10 p-3 rounded-xl border border-${isMatch ? 'green' : 'red'}-500/20">${real}</span>
+                                <span class="opacity-50 block text-[10px] uppercase tracking-widest mb-2 font-bold">إجابة <span class="text-purple-400">${window.escapeHtml(targetName)}</span> الحقيقية:</span>
+                                <span class="font-black ${isMatch ? 'text-green-400' : 'text-red-400'} text-xl block bg-${isMatch ? 'green' : 'red'}-500/10 p-3 rounded-xl border border-${isMatch ? 'green' : 'red'}-500/20">${window.escapeHtml(real)}</span>
                             </div>
                         </div>
                         <button id="close-feedback" class="w-full py-5 bg-white hover:bg-gray-200 text-black rounded-2xl font-black text-xl transition-transform active:scale-95 shadow-xl relative z-10 flex items-center justify-center gap-2">
