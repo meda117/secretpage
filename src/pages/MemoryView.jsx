@@ -2377,8 +2377,9 @@ const MemoryView = ({ data, vaultSession = null, isDarkMode, onEditClick, onQuiz
               ? doc(db, 'memories', data.id, 'vault', vaultSession.viewVaultId, 'live', 'state')
               : doc(db, 'memories', data.id);
 
-      // 2. تحديث التواجد بشكل دوري
+      // 2. تحديث التواجد بشكل موفر لكوتا Firestore (كل 60 ثانية وفقط عندما تكون الصفحة ظاهرة)
       const updatePagePresence = async () => {
+          if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
           try {
               const currentName = localStorage.getItem(`secret_chat_name_${data.id}`) || '';
               await updateDoc(presenceDocRef, {
@@ -2391,7 +2392,7 @@ const MemoryView = ({ data, vaultSession = null, isDarkMode, onEditClick, onQuiz
       };
 
       updatePagePresence(); // تحديث فوري
-      const presenceInterval = setInterval(updatePagePresence, 15000);
+      const presenceInterval = setInterval(updatePagePresence, 60000);
 
       // 3. مراقبة دخول الطرف الآخر لإرسال الإشعار
       const unsubscribe = onSnapshot(presenceDocRef, (snap) => {
@@ -2403,8 +2404,8 @@ const MemoryView = ({ data, vaultSession = null, isDarkMode, onEditClick, onQuiz
               const currentActive = {};
               
               for (const [id, info] of Object.entries(presence)) {
-                  // إذا كان متصلاً خلال آخر 30 ثانية
-                  if (now - info.time < 30000) { 
+                  // إذا كان متصلاً خلال آخر 90 ثانية
+                  if (now - info.time < 90000) { 
                       currentActive[id] = true;
 
                       // إذا كان شخص آخر، واسمه مسجل، ولم يكن متصلاً من قبل (دخول جديد للصفحة)
