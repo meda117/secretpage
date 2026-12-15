@@ -21,7 +21,7 @@
         import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.0/firebase-app.js";
         import { getFirestore, doc, getDoc, setDoc, updateDoc, onSnapshot } from "https://www.gstatic.com/firebasejs/11.6.0/firebase-firestore.js";
         import { getAuth, signInAnonymously, setPersistence, inMemoryPersistence } from "https://www.gstatic.com/firebasejs/11.6.0/firebase-auth.js";
-        import { initializeAppCheck, ReCaptchaV3Provider } from "https://www.gstatic.com/firebasejs/11.6.0/firebase-app-check.js";
+        import { initializeAppCheck, ReCaptchaEnterpriseProvider } from "https://www.gstatic.com/firebasejs/11.6.0/firebase-app-check.js";
 
         // Strict HTML sanitizer to prevent Stored XSS
         window.escapeHtml = function(str) {
@@ -46,7 +46,7 @@
         const app = initializeApp(firebaseConfig);
         try {
             initializeAppCheck(app, {
-                provider: new ReCaptchaV3Provider('6LdNhIssAAAAAGfrlyJhg297c4YLw8Z4r8cFo-gV'),
+                provider: new ReCaptchaEnterpriseProvider('6LdNhIssAAAAAGfrlyJhg297c4YLw8Z4r8cFo-gV'),
                 isTokenAutoRefreshEnabled: true
             });
         } catch (e) {}
