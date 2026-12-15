@@ -1,0 +1,450 @@
+rules_version = '2';
+
+// =============================================================================
+// SecretPage (secretpage.online — Firebase project: secret-72655)
+// Cloud Firestore Security Rules (v2)
+// =============================================================================
+//
+// Assumed Data Model
+// =============================================================================
+//
+// Collection: /admins/{uid}
+// Document ID: Firebase Auth UID (non-anonymous admin account)
+// Fields (Admin SDK / Firebase Console managed ONLY — never client-writable):
+//   - role: string (required, must be 'admin')
+//   - active: bool (required, must be true)
+//
+// Collection: /admin_memories/{memoryId}
+// Document ID: matches /memories/{memoryId}
+// Fields: Sensitive admin index record (passwords, DEK, editToken, vault IDs).
+// Access: Strictly Admin-only read & write.
+//
+// Collection: /settings/{docId}
+// Document ID: 'website' (public business branding & social links)
+// Fields: name, desc, whatsapp, facebook, instagram, tiktok, youtube, logoUrl
+// Access: Public `get` for docId == 'website' ONLY; Admin-only `list` & `write`.
+//
+// Collection: /leads/{leadId}
+// Document ID: Auto-generated
+// Fields (PII — strictly Admin-only read/update/delete):
+//   - name: string (required, 2..80 chars)
+//   - nickname: string (required, 0..50 chars)
+//   - phone: string (required, 8..20 chars)
+//   - status: string (required on create: 'pending')
+//   - isArchived: bool (required on create: false)
+//   - createdAt: timestamp (required on create: == request.time)
+//
+// Collection: /visits/{visitId}
+// Document ID: Auto-generated
+// Fields:
+//   - date: string (required, 10 chars, YYYY-MM-DD)
+//   - month: string (required, 7 chars, YYYY-MM)
+//   - timestamp: timestamp (required on create: == request.time)
+//   - isArchived: bool (required on create: false)
+//   - source: string (required, enum: Facebook|Instagram|TikTok|Google|WhatsApp|Direct|Other)
+//
+// Collection: /memories/{memoryId}
+// Document ID: Auto-generated or custom memory ID
+// Fields (v2): Public login shell ONLY (securityVersion == 2, isArchived,
+//   loginTitle, loginDescription, loginIcon, loginImage, loginPlaceholder,
+//   loginButtonText, backgroundAnimation, themeColors, loadingText,
+//   allowChat, allowVoiceCall, allowAppInstall, allowGames, viewSalt,
+//   editSalt, hasEditPassword, createdAt, updatedAt).
+//   For v2 docs, ONLY Admin can update. Legacy v1 docs (!= 2) allow bounded
+//   client updates while locking all protected admin/security/password fields.
+//
+// Subcollection: /memories/{memoryId}/_meta/{docId}
+// Document ID: 'security'
+// Fields: v, viewVaultId, editVaultId, editTokenHash (64-char lowercase SHA-256 hex)
+// Access: Admin-only read/write; read internally by Rules via get().
+//
+// Subcollection: /memories/{memoryId}/_edit_sessions/{uid}
+// Document ID: request.auth.uid (write-only atomic proof doc)
+// Fields:
+//   - editToken: string (required, 64 chars, SHA-256 hex must match _meta/security.editTokenHash)
+//   - updatedAt: timestamp (required, == request.time)
+// Access: Admin-only read/delete; client create/update only for own uid with valid proof.
+//
+// Subcollection: /memories/{memoryId}/vault/{vaultId}
+// Document ID: 64-char lowercase hex PBKDF2-derived unguessable vault ID
+// Fields:
+//   - v: int (2, immutable for clients)
+//   - wrappedDek: map (immutable for clients)
+//   - encryptedContent: map { v: 2, iv: string, ct: string } (updatable with atomic edit proof)
+//   - hasEditPassword: bool (immutable for clients)
+//   - updatedAt: timestamp (== request.time on client update)
+//
+// Subcollection: /memories/{memoryId}/vault/{vaultId}/live/{docId}
+// Document ID: 'state'
+// Fields (all optional except strict allowlist):
+//   - v: int (2)
+//   - encryptedChatMessages: list (max 500 items)
+//   - encryptedQuiz: map { v: 2, iv: string, ct: string } or null
+//   - chatBg: string (max 2048 chars)
+//   - chatBgOpacity: number (0..1)
+//   - chatBgPosition: map { x: number, y: number }
+//   - chatPresence: map (max 50 entries)
+//   - pagePresence: map (max 50 entries)
+//   - rtcCall: map or null
+//   - updatedAt: timestamp
+//
+// Subcollection: /memories/{memoryId}/edit_vault/{editVaultId}
+// Document ID: 64-char lowercase hex PBKDF2-derived unguessable edit vault ID
+// Fields: v, wrapped (AES-256-GCM wrapped DEK + viewVaultId + editToken), updatedAt
+// Access: Admin-only list/create/update/delete; client `get` only by exact 64-hex ID.
+//
+// Collection: /game_rooms/{roomId}
+// Document ID: ^[A-Za-z0-9_-]{6,64}_ajnek$
+// Fields:
+//   - status: string ('waiting'|'playing_self'|'playing_guess'|'finished'|'closed')
+//   - currentQ: int (0..50)
+//   - p1, p2: map { id, name, gender, ready, answers, guesses, score }
+//   - lastAction: number (epoch ms, written by games.html)
+//   - createdAt, updatedAt: timestamp (optional; createdAt immutable once set)
+//
+// =============================================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // =========================================================================
+    // Core Authentication & Authorization Helpers
+    // =========================================================================
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isNonAnonymous() {
+      return request.auth != null &&
+             request.auth.token.firebase.sign_in_provider != 'anonymous';
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isAdmin() {
+      return isNonAnonymous() &&
+             exists(/databases/$(database)/documents/admins/$(request.auth.uid)) &&
+             get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.get('role', '') == 'admin' &&
+             get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.get('active', false) == true;
+    }
+
+    // =========================================================================
+    // Generic Schema, Cryptographic & Vault Helpers
+    // =========================================================================
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isValidVaultId(id) {
+      return id is string &&
+             id.size() == 64 &&
+             id.matches('^[0-9a-f]{64}$');
+    }
+
+    function isValidGameRoomId(roomId) {
+      return roomId is string &&
+             roomId.matches('^[A-Za-z0-9_-]{6,64}_ajnek$');
+    }
+
+    function sha256HexLower(val) {
+      return hashing.sha256(val.toUtf8()).toHexString().lower();
+    }
+
+    function memoryActive(memoryId) {
+      return exists(/databases/$(database)/documents/memories/$(memoryId)) &&
+             get(/databases/$(database)/documents/memories/$(memoryId)).data.get('isArchived', false) != true;
+    }
+
+    function vaultExists(memoryId, vaultId) {
+      return exists(/databases/$(database)/documents/memories/$(memoryId)/vault/$(vaultId));
+    }
+
+    function isValidEditToken(memoryId, token) {
+      return token is string &&
+             token.size() == 64 &&
+             exists(/databases/$(database)/documents/memories/$(memoryId)/_meta/security) &&
+             get(/databases/$(database)/documents/memories/$(memoryId)/_meta/security).data.get('editTokenHash', '') is string &&
+             get(/databases/$(database)/documents/memories/$(memoryId)/_meta/security).data.get('editTokenHash', '').size() == 64 &&
+             sha256HexLower(token) == get(/databases/$(database)/documents/memories/$(memoryId)/_meta/security).data.get('editTokenHash', '');
+    }
+
+    function isValidEditProof(memoryId) {
+      return existsAfter(/databases/$(database)/documents/memories/$(memoryId)/_edit_sessions/$(request.auth.uid)) &&
+             getAfter(/databases/$(database)/documents/memories/$(memoryId)/_edit_sessions/$(request.auth.uid)).data.get('updatedAt', null) == request.time &&
+             isValidEditToken(
+               memoryId,
+               getAfter(/databases/$(database)/documents/memories/$(memoryId)/_edit_sessions/$(request.auth.uid)).data.get('editToken', '')
+             );
+    }
+
+    function isValidEncryptedEnvelope(env, maxCtLen) {
+      return env is map &&
+             env.keys().hasOnly(['v', 'iv', 'ct']) &&
+             env.keys().hasAll(['v', 'iv', 'ct']) &&
+             env.v == 2 &&
+             env.iv is string && env.iv.size() >= 12 && env.iv.size() <= 64 &&
+             env.ct is string && env.ct.size() > 0 && env.ct.size() <= maxCtLen;
+    }
+
+    // =========================================================================
+    // Domain Validators (Applied Consistently on Create & Update)
+    // =========================================================================
+
+    function isValidLeadCreate(data) {
+      return hasOnlyAllowedFields(['name', 'nickname', 'phone', 'status', 'isArchived', 'createdAt']) &&
+             hasRequiredFields(['name', 'nickname', 'phone', 'status', 'isArchived', 'createdAt']) &&
+             data.name is string && data.name.size() >= 2 && data.name.size() <= 80 &&
+             data.nickname is string && data.nickname.size() <= 50 &&
+             data.phone is string && data.phone.size() >= 8 && data.phone.size() <= 20 &&
+             data.status == 'pending' &&
+             data.isArchived == false &&
+             data.createdAt == request.time;
+    }
+
+    function isValidVisitCreate(data) {
+      return hasOnlyAllowedFields(['date', 'month', 'timestamp', 'isArchived', 'source']) &&
+             hasRequiredFields(['date', 'month', 'timestamp', 'isArchived', 'source']) &&
+             data.date is string && data.date.size() == 10 && data.date.matches('^\\d{4}-\\d{2}-\\d{2}$') &&
+             data.month is string && data.month.size() == 7 && data.month.matches('^\\d{4}-\\d{2}$') &&
+             data.isArchived == false &&
+             data.source in ['Facebook', 'Instagram', 'TikTok', 'Google', 'WhatsApp', 'Direct', 'Other'] &&
+             data.timestamp == request.time;
+    }
+
+    function isValidLegacyV1MemoryUpdate() {
+      return isSignedIn() &&
+             resource.data.get('securityVersion', 1) != 2 &&
+             resource.data.get('isArchived', false) != true &&
+             areImmutableFieldsUnchanged([
+               'isArchived', 'showInPortfolio', 'portfolioTitle',
+               'allowChat', 'allowVoiceCall', 'allowAppInstall', 'allowGames',
+               'securityVersion', 'viewSalt', 'editSalt', 'hasEditPassword',
+               'password', 'editPassword', 'createdAt',
+               'loginTitle', 'loginDescription', 'loginButtonText', 'loginPlaceholder',
+               'loginIcon', 'loginImage', 'memoryTitle', 'loadingText'
+             ]);
+    }
+
+    function isValidEditSessionWrite(memoryId, uid) {
+      return isOwner(uid) &&
+             memoryActive(memoryId) &&
+             hasOnlyAllowedFields(['editToken', 'updatedAt']) &&
+             hasRequiredFields(['editToken', 'updatedAt']) &&
+             request.resource.data.updatedAt == request.time &&
+             isValidEditToken(memoryId, request.resource.data.editToken);
+    }
+
+    function isValidVaultClientUpdate(memoryId, vaultId) {
+      return isSignedIn() &&
+             isValidVaultId(vaultId) &&
+             memoryActive(memoryId) &&
+             request.resource.data.diff(resource.data).affectedKeys().hasOnly(['encryptedContent', 'updatedAt']) &&
+             isValidEncryptedEnvelope(request.resource.data.encryptedContent, 900000) &&
+             request.resource.data.updatedAt == request.time &&
+             isValidEditProof(memoryId);
+    }
+
+    function isValidRtcSessionDescription(desc) {
+      return desc is map &&
+             desc.keys().hasOnly(['type', 'sdp']) &&
+             (!('type' in desc) || (desc.type is string && desc.type.size() <= 32)) &&
+             (!('sdp' in desc) || (desc.sdp is string && desc.sdp.size() <= 32768));
+    }
+
+    function isValidRtcCall(rtc) {
+      return rtc == null ||
+             (rtc is map &&
+              rtc.keys().hasOnly([
+                'status', 'callerId', 'callerName', 'offer', 'answer',
+                'callerCandidates', 'calleeCandidates', 'timestamp'
+              ]) &&
+              (!('status' in rtc) || rtc.status in ['ringing', 'connected', 'ended']) &&
+              (!('callerId' in rtc) || (rtc.callerId is string && rtc.callerId.size() <= 100)) &&
+              (!('callerName' in rtc) || (rtc.callerName is string && rtc.callerName.size() <= 100)) &&
+              (!('offer' in rtc) || isValidRtcSessionDescription(rtc.offer)) &&
+              (!('answer' in rtc) || isValidRtcSessionDescription(rtc.answer)) &&
+              (!('callerCandidates' in rtc) || (rtc.callerCandidates is list && rtc.callerCandidates.size() <= 100)) &&
+              (!('calleeCandidates' in rtc) || (rtc.calleeCandidates is list && rtc.calleeCandidates.size() <= 100)) &&
+              (!('timestamp' in rtc) || rtc.timestamp is number));
+    }
+
+    function isValidLiveStateWrite(memoryId, vaultId, docId, data) {
+      return isSignedIn() &&
+             isValidVaultId(vaultId) &&
+             docId == 'state' &&
+             memoryActive(memoryId) &&
+             vaultExists(memoryId, vaultId) &&
+             hasOnlyAllowedFields([
+               'v', 'encryptedChatMessages', 'encryptedQuiz',
+               'chatBg', 'chatBgOpacity', 'chatBgPosition',
+               'chatPresence', 'pagePresence', 'rtcCall', 'updatedAt'
+             ]) &&
+             (!('v' in data) || data.v == 2) &&
+             (!('encryptedChatMessages' in data) || (data.encryptedChatMessages is list && data.encryptedChatMessages.size() <= 500)) &&
+             (!('encryptedQuiz' in data) || data.encryptedQuiz == null || isValidEncryptedEnvelope(data.encryptedQuiz, 200000)) &&
+             (!('chatBg' in data) || (data.chatBg is string && data.chatBg.size() <= 2048)) &&
+             (!('chatBgOpacity' in data) || (data.chatBgOpacity is number && data.chatBgOpacity >= 0 && data.chatBgOpacity <= 1)) &&
+             (!('chatBgPosition' in data) || (
+               data.chatBgPosition is map &&
+               data.chatBgPosition.keys().hasOnly(['x', 'y']) &&
+               (!('x' in data.chatBgPosition) || data.chatBgPosition.x is number) &&
+               (!('y' in data.chatBgPosition) || data.chatBgPosition.y is number)
+             )) &&
+             (!('chatPresence' in data) || (data.chatPresence is map && data.chatPresence.size() <= 50)) &&
+             (!('pagePresence' in data) || (data.pagePresence is map && data.pagePresence.size() <= 50)) &&
+             (!('rtcCall' in data) || isValidRtcCall(data.rtcCall)) &&
+             (!('updatedAt' in data) || data.updatedAt is timestamp);
+    }
+
+    function isValidGamePlayer(player) {
+      return player is map &&
+             player.keys().hasOnly(['id', 'name', 'gender', 'ready', 'answers', 'guesses', 'score']) &&
+             (!('id' in player) || player.id == null || (player.id is string && player.id.size() <= 64)) &&
+             (!('name' in player) || (player.name is string && player.name.size() <= 120)) &&
+             (!('gender' in player) || player.gender in ['', 'boy', 'girl']) &&
+             (!('ready' in player) || player.ready is bool) &&
+             (!('answers' in player) || (player.answers is map && player.answers.size() <= 20)) &&
+             (!('guesses' in player) || (player.guesses is map && player.guesses.size() <= 20)) &&
+             (!('score' in player) || (player.score is int && player.score >= 0 && player.score <= 50));
+    }
+
+    function isValidGameRoom(data) {
+      return hasOnlyAllowedFields(['status', 'currentQ', 'p1', 'p2', 'lastAction', 'createdAt', 'updatedAt']) &&
+             hasRequiredFields(['status']) &&
+             data.status in ['waiting', 'playing_self', 'playing_guess', 'finished', 'closed'] &&
+             (!('currentQ' in data) || (data.currentQ is int && data.currentQ >= 0 && data.currentQ <= 50)) &&
+             (!('p1' in data) || isValidGamePlayer(data.p1)) &&
+             (!('p2' in data) || isValidGamePlayer(data.p2)) &&
+             (!('lastAction' in data) || data.lastAction is number) &&
+             (!('createdAt' in data) || data.createdAt is timestamp) &&
+             (!('updatedAt' in data) || data.updatedAt is timestamp);
+    }
+
+    // =========================================================================
+    // 1. Admins Registry (/admins/{uid})
+    // =========================================================================
+    match /admins/{uid} {
+      allow get: if isNonAnonymous() && request.auth.uid == uid;
+      allow list, create, update, delete: if false;
+    }
+
+    // =========================================================================
+    // 2. Admin-Only Memory Index (/admin_memories/{memoryId})
+    // =========================================================================
+    match /admin_memories/{memoryId} {
+      allow read, write: if isAdmin();
+    }
+
+    // =========================================================================
+    // 3. Site Settings (/settings/{docId})
+    // =========================================================================
+    match /settings/{docId} {
+      allow get: if docId == 'website';
+      allow list, write: if isAdmin();
+    }
+
+    // =========================================================================
+    // 4. Customer Leads (/leads/{leadId}) — PII Protected
+    // =========================================================================
+    match /leads/{leadId} {
+      allow read, update, delete: if isAdmin();
+      allow create: if isSignedIn() && isValidLeadCreate(request.resource.data);
+    }
+
+    // =========================================================================
+    // 5. Public Visit Analytics (/visits/{visitId})
+    // =========================================================================
+    match /visits/{visitId} {
+      allow read, update, delete: if isAdmin();
+      allow create: if isSignedIn() && isValidVisitCreate(request.resource.data);
+    }
+
+    // =========================================================================
+    // 6. Memories Public Shell & v2 Encrypted Vault Subcollections
+    // =========================================================================
+    match /memories/{memoryId} {
+      allow list: if isAdmin();
+      allow get: if isAdmin() || (isSignedIn() && resource.data.get('isArchived', false) != true);
+      allow create, delete: if isAdmin();
+      // v2 docs: Admin-only update. Legacy v1 docs: protected fields locked.
+      allow update: if isAdmin() || isValidLegacyV1MemoryUpdate();
+
+      // 6a. Internal Rules-Only Security Metadata (never client-accessible)
+      match /_meta/{docId} {
+        allow read, write: if isAdmin();
+      }
+
+      // 6b. Write-Only Atomic Edit Proof Sessions
+      match /_edit_sessions/{uid} {
+        allow read, delete: if isAdmin();
+        allow create, update: if isAdmin() || isValidEditSessionWrite(memoryId, uid);
+      }
+
+      // 6c. Encrypted Customer Memory Vault (64-hex PBKDF2-derived ID)
+      match /vault/{vaultId} {
+        allow list: if isAdmin();
+        allow get: if isAdmin() || (isSignedIn() && isValidVaultId(vaultId) && memoryActive(memoryId));
+        allow create, delete: if isAdmin();
+        allow update: if isAdmin() || isValidVaultClientUpdate(memoryId, vaultId);
+
+        // 6d. Interactive Encrypted Live State (chat, quiz, presence, WebRTC)
+        match /live/{docId} {
+          allow list, delete: if isAdmin();
+          allow get: if isAdmin() || (
+            isSignedIn() &&
+            isValidVaultId(vaultId) &&
+            docId == 'state' &&
+            memoryActive(memoryId) &&
+            vaultExists(memoryId, vaultId)
+          );
+          allow create, update: if isAdmin() || isValidLiveStateWrite(memoryId, vaultId, docId, request.resource.data);
+        }
+      }
+
+      // 6e. Edit Vault (wrapped DEK + editToken, encrypted under editPassword)
+      match /edit_vault/{editVaultId} {
+        allow list: if isAdmin();
+        allow get: if isAdmin() || (isSignedIn() && isValidVaultId(editVaultId) && memoryActive(memoryId));
+        allow create, update, delete: if isAdmin();
+      }
+    }
+
+    // =========================================================================
+    // 7. Interactive Game Rooms (/game_rooms/{roomId})
+    // =========================================================================
+    match /game_rooms/{roomId} {
+      allow list, delete: if isAdmin();
+      allow get: if isAdmin() || (isSignedIn() && isValidGameRoomId(roomId));
+      allow create: if isAdmin() || (
+        isSignedIn() &&
+        isValidGameRoomId(roomId) &&
+        isValidGameRoom(request.resource.data)
+      );
+      allow update: if isAdmin() || (
+        isSignedIn() &&
+        isValidGameRoomId(roomId) &&
+        isValidGameRoom(request.resource.data) &&
+        (!('createdAt' in resource.data) || request.resource.data.createdAt == resource.data.createdAt)
+      );
+    }
+
+    // =========================================================================
+    // 8. Default Deny Catch-All
+    // =========================================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
