@@ -482,9 +482,14 @@ const MemoryEditor = ({ onCancel, onSave, isDarkMode, initialData, isClientMode 
                     }
 
                     // Step 4: Sync visual theme to public shell so login/loading screens match immediately
+                    const tc = privateContent.themeColors || {};
                     batch.update(doc(db, "memories", targetId), {
-                        backgroundAnimation: privateContent.backgroundAnimation || 'classic',
-                        themeColors: privateContent.themeColors || { start: '#0f172a', end: '#020617', accent: '#f43f5e' },
+                        backgroundAnimation: String(privateContent.backgroundAnimation || 'classic').slice(0, 40),
+                        themeColors: {
+                            start: String(tc.start || '').slice(0, 32),
+                            end: String(tc.end || '').slice(0, 32),
+                            accent: String(tc.accent || '#f43f5e').slice(0, 32),
+                        },
                         updatedAt: serverTimestamp(),
                     });
 
@@ -512,7 +517,10 @@ const MemoryEditor = ({ onCancel, onSave, isDarkMode, initialData, isClientMode 
                         currentEditPassword: finalEditPasswordForRecord,
                     };
 
-                    alert("تم حفظ التعديلات المشفرة بنجاح! ✨🛡️\nالرابط الخاص بك (والـ QR Code) سيظل كما هو ولن يتغير أبداً.");
+                    const passwordChangedMsg = (isChangingViewPass || isChangingEditPass)
+                        ? "تم حفظ التعديلات وتحديث كلمات المرور المشفرة بنجاح! ✨🔐\nالرابط الخاص بك (والـ QR Code) سيظل كما هو ولن يتغير أبداً."
+                        : "تم حفظ التعديلات المشفرة بنجاح! ✨🛡️\nالرابط الخاص بك (والـ QR Code) سيظل كما هو ولن يتغير أبداً.";
+                    alert(passwordChangedMsg);
                     onSave({ ...initialData, ...privateContent, id: targetId }, updatedVaultSession);
                     return;
                 } catch (err) {
@@ -667,7 +675,10 @@ const MemoryEditor = ({ onCancel, onSave, isDarkMode, initialData, isClientMode 
         
         <div className="flex justify-between items-center p-6 md:p-8 border-b border-white/5 bg-black/20">
             <div>
-                <h2 className="text-xl md:text-2xl font-black font-alexandria mb-1 text-transparent bg-clip-text bg-gradient-to-r from-indigo-400 to-pink-500">{isClientMode ? 'تعديل صفحتي ✨' : (initialData ? 'تعديل الذكرى' : 'تصميم ذكرى جديدة')}</h2>
+                <h2 className="text-xl md:text-2xl font-black font-alexandria mb-1 text-transparent bg-clip-text bg-gradient-to-r from-indigo-400 to-pink-500 flex items-center gap-2">
+                    {isClientMode ? 'تعديل صفحتي ✨' : (initialData ? 'تعديل الذكرى' : 'تصميم ذكرى جديدة')}
+                    <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-white/10 text-gray-300">v2.2</span>
+                </h2>
                 <p className="text-xs opacity-50 font-bold tracking-widest">خطوة {step} من 4</p>
             </div>
             <div className="flex gap-4 items-center">

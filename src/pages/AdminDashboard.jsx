@@ -517,6 +517,13 @@ const AdminDashboard = ({ onLogOut, onCreateNew, onEdit, isDarkMode }) => {
 
         <div className="flex items-center gap-3">
           <button
+            onClick={() => loadAllAdminData()}
+            className="flex items-center gap-1.5 px-3 py-2 rounded-lg text-sm font-bold text-gray-500 hover:text-indigo-500 hover:bg-indigo-50 dark:hover:bg-indigo-500/10 transition-colors"
+            title="تحديث البيانات"
+          >
+            <RefreshCw size={16} /> <span className="hidden md:inline">تحديث</span>
+          </button>
+          <button
             onClick={onLogOut}
             className="hidden md:flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-bold text-gray-500 hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-500/10 transition-colors"
           >
