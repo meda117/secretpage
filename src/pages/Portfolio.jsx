@@ -14,7 +14,7 @@ const PortfolioLanding = ({ isDarkMode, toggleTheme }) => {
   const [siteSettings, setSiteSettings] = useState({
       name: "SecretPage",
       desc: "التجربة الرقمية الأرقى للذكريات والمفاجآت",
-      whatsapp: "201202789980",
+      whatsapp: import.meta.env.VITE_WHATSAPP_NUMBER || "",
       facebook: "", instagram: "", tiktok: "", youtube: "",
       logoUrl: null
   });
@@ -440,7 +440,7 @@ const PortfolioLanding = ({ isDarkMode, toggleTheme }) => {
                      <div>
                          <h4 className="font-black mb-4 md:mb-6 text-base md:text-lg font-alexandria">معلومات التواصل</h4>
                          <ul className={`space-y-3 md:space-y-4 text-sm font-medium ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>
-                             <li className="flex items-center gap-2"><Phone size={16}/> <span dir="ltr">+{siteSettings.whatsapp || "20 120 278 9980"}</span></li>
+                             {siteSettings.whatsapp && <li className="flex items-center gap-2"><Phone size={16}/> <span dir="ltr">+{String(siteSettings.whatsapp).replace(/[^\d]/g, '')}</span></li>}
                              <li className="flex items-center gap-2"><Globe size={16}/> Egypt</li>
                          </ul>
                      </div>

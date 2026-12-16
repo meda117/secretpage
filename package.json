@@ -6,7 +6,7 @@
   "homepage": "https://secretpage.online/",
   "scripts": {
     "dev": "vite",
-    "build": "vite build && copy games.html dist\\ && echo secretpage.online > dist\\CNAME",
+    "build": "vite build && echo secretpage.online > dist\\CNAME",
     "lint": "eslint .",
     "preview": "vite preview",
     "predeploy": "npm run build",

@@ -54,7 +54,7 @@ const LeadFormModal = ({ isOpen, onClose, isDarkMode, siteSettings }) => {
             }
             rawText += `\nوده رقم التواصل: ${cleanPhone}\n\nحابب أعرف التفاصيل وأبدأ إنشاء الصفحة ❤️`;
 
-            const whatsappNumber = String(siteSettings?.whatsapp || '201202789980').replace(/[^\d]/g, '');
+            const whatsappNumber = String(siteSettings?.whatsapp || import.meta.env.VITE_WHATSAPP_NUMBER || '').replace(/[^\d]/g, '');
             window.open(`https://wa.me/${whatsappNumber}?text=${encodeURIComponent(rawText)}`, '_blank', 'noopener,noreferrer');
             onClose();
             

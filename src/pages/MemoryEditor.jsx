@@ -675,9 +675,8 @@ const MemoryEditor = ({ onCancel, onSave, isDarkMode, initialData, isClientMode 
         
         <div className="flex justify-between items-center p-6 md:p-8 border-b border-white/5 bg-black/20">
             <div>
-                <h2 className="text-xl md:text-2xl font-black font-alexandria mb-1 text-transparent bg-clip-text bg-gradient-to-r from-indigo-400 to-pink-500 flex items-center gap-2">
+                <h2 className="text-xl md:text-2xl font-black font-alexandria mb-1 text-transparent bg-clip-text bg-gradient-to-r from-indigo-400 to-pink-500">
                     {isClientMode ? 'تعديل صفحتي ✨' : (initialData ? 'تعديل الذكرى' : 'تصميم ذكرى جديدة')}
-                    <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-white/10 text-gray-300">v2.2</span>
                 </h2>
                 <p className="text-xs opacity-50 font-bold tracking-widest">خطوة {step} من 4</p>
             </div>

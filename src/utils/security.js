@@ -416,6 +416,23 @@ export function sanitizeExternalUrl(url) {
   return isSafeHttpUrl(candidate) ? candidate : '';
 }
 
+export function sanitizeMediaUrl(url) {
+  if (!url || typeof url !== 'string') return '';
+  const trimmed = url.trim();
+  if (!trimmed) return '';
+  // Allow only https:// or in-memory blob: URLs, and strip CSS/HTML breakout chars
+  if (/[\r\n"'()\\<>]/.test(trimmed)) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'blob:') {
+      return parsed.href;
+    }
+    return '';
+  } catch {
+    return '';
+  }
+}
+
 const ALLOWED_IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif', 'image/avif']);
 const ALLOWED_VIDEO_MIMES = new Set(['video/mp4', 'video/webm', 'video/quicktime']);
 const ALLOWED_AUDIO_MIMES = new Set([

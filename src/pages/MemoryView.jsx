@@ -15,6 +15,7 @@ import {
   resetRateLimit,
   validateUploadFile,
   markMemoryUnlockedInSession,
+  sanitizeMediaUrl,
 } from '../utils/security.js';
 
 const ChatAudioPlayer = ({ src, isMe, accentColor }) => {
@@ -1110,11 +1111,11 @@ const ChatWidget = ({ memoryData, memoryId, isDarkMode, themeColors, vaultSessio
                         ) : (
                             <div className="flex-1 flex flex-col relative overflow-hidden bg-transparent">
                                 {/* ✅ استخدام fixed للخلفية لجعلها ثابتة بحجم نافذة المتصفح ولا تتأثر بحركة العناصر الداخلية */}
-                                {chatBg && !showSettings && (
+                                {sanitizeMediaUrl(chatBg) && !showSettings && (
                                     <div 
                                         className="fixed inset-0 pointer-events-none z-[-1] transition-opacity duration-300" 
                                         style={{ 
-                                            backgroundImage: `url(${chatBg})`, 
+                                            backgroundImage: `url("${sanitizeMediaUrl(chatBg)}")`, 
                                             backgroundSize: 'cover', 
                                             backgroundRepeat: 'no-repeat',
                                             backgroundPosition: `${bgPosition.x}% ${bgPosition.y}%`, 
@@ -1695,7 +1696,7 @@ const PasswordWall = ({ memoryData, onUnlock, isDarkMode }) => {
       <DynamicBackground isDarkMode={isDarkMode} type={memoryData.backgroundAnimation || 'classic'} customColors={memoryData.themeColors} />
       <div className="max-w-md w-full p-8 text-center relative z-10 bg-black/30 border border-white/10 backdrop-blur-2xl rounded-[2.5rem] shadow-2xl animate-fade-in">
         <div className="w-24 h-24 mx-auto rounded-full flex items-center justify-center mb-6 animate-float bg-white/5 text-white shadow-[0_0_20px_rgba(255,255,255,0.1)] border border-white/10 relative overflow-hidden">
-            {memoryData.loginImage ? <img src={memoryData.loginImage} className="w-full h-full object-cover" /> : <PageIcon size={40} style={{color: accent}} className="drop-shadow-lg" />}
+            {sanitizeMediaUrl(memoryData.loginImage) ? <img src={sanitizeMediaUrl(memoryData.loginImage)} className="w-full h-full object-cover" /> : <PageIcon size={40} style={{color: accent}} className="drop-shadow-lg" />}
         </div>
         <h2 className="text-3xl font-bold mb-2 font-alexandria drop-shadow-md">{memoryData.loginTitle || `رسالة خاصة`}</h2>
         <p className="mb-6 text-sm opacity-70 leading-relaxed max-w-[80%] mx-auto">{memoryData.loginDescription || "المحتوى ده سري، اكتب الباسورد عشان تفتح الهدية."}</p>
@@ -2725,7 +2726,7 @@ const MemoryView = ({ data, vaultSession = null, isDarkMode, onEditClick, onQuiz
       )}
 
       <header className="relative h-[80vh] flex items-center justify-center overflow-hidden">
-        {data.coverImage ? (data.coverType === 'video' ? <><div className={`absolute inset-0 bg-gradient-to-b z-10 ${isDarkMode ? 'from-black/30 via-[#050511]/60 to-[#050511]' : 'from-white/10 via-[#fff5f7]/60 to-[#fff5f7]'}`}></div><video src={data.coverImage} className="absolute inset-0 w-full h-full object-cover opacity-80" autoPlay muted loop playsInline /></> : <><div className={`absolute inset-0 bg-gradient-to-b z-10 ${isDarkMode ? 'from-black/30 via-[#050511]/60 to-[#050511]' : 'from-white/10 via-[#fff5f7]/60 to-[#fff5f7]'}`}></div><img src={data.coverImage} className="absolute inset-0 w-full h-full object-cover opacity-80" alt="Cover" /></>) : <div className={`absolute inset-0 bg-gradient-to-br ${isDarkMode ? 'from-indigo-900 to-purple-900' : 'from-indigo-200 to-purple-300'}`}></div>}
+        {sanitizeMediaUrl(data.coverImage) ? (data.coverType === 'video' ? <><div className={`absolute inset-0 bg-gradient-to-b z-10 ${isDarkMode ? 'from-black/30 via-[#050511]/60 to-[#050511]' : 'from-white/10 via-[#fff5f7]/60 to-[#fff5f7]'}`}></div><video src={sanitizeMediaUrl(data.coverImage)} className="absolute inset-0 w-full h-full object-cover opacity-80" autoPlay muted loop playsInline /></> : <><div className={`absolute inset-0 bg-gradient-to-b z-10 ${isDarkMode ? 'from-black/30 via-[#050511]/60 to-[#050511]' : 'from-white/10 via-[#fff5f7]/60 to-[#fff5f7]'}`}></div><img src={sanitizeMediaUrl(data.coverImage)} className="absolute inset-0 w-full h-full object-cover opacity-80" alt="Cover" /></>) : <div className={`absolute inset-0 bg-gradient-to-br ${isDarkMode ? 'from-indigo-900 to-purple-900' : 'from-indigo-200 to-purple-300'}`}></div>}
         <div className={`absolute inset-0 bg-gradient-to-t via-transparent to-transparent z-10 ${isDarkMode ? 'from-[#050511]' : 'from-[#fff5f7]'}`}></div>
         <div className="relative z-20 text-center px-4 max-w-2xl mt-20">
            {data.eventTitle && <div className={`inline-block px-4 py-2 rounded-full backdrop-blur-md mb-6 border font-bold animate-fade-in shadow-lg ${isDarkMode ? 'text-white/90 border-white/20' : 'text-gray-900 bg-white/50 border-white/40'}`}>✨ {data.eventTitle}</div>}
