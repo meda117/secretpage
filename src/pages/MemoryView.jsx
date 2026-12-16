@@ -17,6 +17,12 @@ import {
   markMemoryUnlockedInSession,
   sanitizeMediaUrl,
 } from '../utils/security.js';
+import {
+  getSharedAudio,
+  unlockAudioOnGesture,
+  preloadYouTubeApi,
+  primeDirectAudioTrack,
+} from '../utils/audioEngine.js';
 
 const ChatAudioPlayer = ({ src, isMe, accentColor }) => {
     const [isPlaying, setIsPlaying] = useState(false);
@@ -1579,11 +1585,19 @@ const PasswordWall = ({ memoryData, onUnlock, isDarkMode }) => {
   const [statusMsg, setStatusMsg] = useState('');
   const [checking, setChecking] = useState(false);
 
+  // Preload YouTube IFrame API while user enters password so music starts with 0ms script delay
+  useEffect(() => {
+    preloadYouTubeApi();
+  }, []);
+
   const handleSubmit = async (e) => {
     e.preventDefault();
     setStatusMsg('');
     const cleanInput = input.trim();
     if (!cleanInput || checking) return;
+
+    // SYNCHRONOUSLY unlock browser audio inside the button click gesture BEFORE any await!
+    unlockAudioOnGesture();
 
     const bucket = `pw_${memoryData.id}`;
     const rl = checkRateLimit(bucket, 5, 60);
@@ -1598,14 +1612,18 @@ const PasswordWall = ({ memoryData, onUnlock, isDarkMode }) => {
     if (memoryData?.securityVersion === 2 && memoryData?.viewSalt) {
       setChecking(true);
       try {
-        // 1. Try View Password Vault
+        // 1. Try View Password Vault + Live State IN PARALLEL (cuts network latency in half!)
         const viewMat = await derivePasswordMaterial(cleanInput, memoryData.viewSalt, memoryData.id, 'view');
-        let viewSnap = await getDoc(doc(db, 'memories', memoryData.id, 'vault', viewMat.vaultId));
+        const [viewSnap, preloadedLiveSnap] = await Promise.all([
+          getDoc(doc(db, 'memories', memoryData.id, 'vault', viewMat.vaultId)),
+          getDoc(doc(db, 'memories', memoryData.id, 'vault', viewMat.vaultId, 'live', 'state')).catch(() => null),
+        ]);
         let dekKey = null;
         let resolvedViewVaultId = null;
         let editToken = null;
         let vaultData = null;
         let editVaultMeta = null;
+        let liveSnap = preloadedLiveSnap;
 
         if (viewSnap.exists() && viewSnap.data()?.wrappedDek) {
           const { dek } = await decryptJson(viewSnap.data().wrappedDek, viewMat.kek);
@@ -1613,7 +1631,7 @@ const PasswordWall = ({ memoryData, onUnlock, isDarkMode }) => {
           resolvedViewVaultId = viewMat.vaultId;
           vaultData = viewSnap.data();
         } else if (memoryData.hasEditPassword && memoryData.editSalt) {
-          // 2. Fallback: Try Edit Password Vault (supports opening the page with editPassword)
+          // 2. Fallback: Try Edit Password Vault
           const editMat = await derivePasswordMaterial(cleanInput, memoryData.editSalt, memoryData.id, 'edit');
           const editSnap = await getDoc(doc(db, 'memories', memoryData.id, 'edit_vault', editMat.vaultId));
           if (editSnap.exists() && editSnap.data()?.wrapped) {
@@ -1621,9 +1639,12 @@ const PasswordWall = ({ memoryData, onUnlock, isDarkMode }) => {
             dekKey = await importAesKeyFromBase64(unlockedEdit.dek);
             resolvedViewVaultId = unlockedEdit.viewVaultId;
             editToken = unlockedEdit.editToken;
-            const vSnap = await getDoc(doc(db, 'memories', memoryData.id, 'vault', resolvedViewVaultId));
+            const [vSnap, lSnap] = await Promise.all([
+              getDoc(doc(db, 'memories', memoryData.id, 'vault', resolvedViewVaultId)),
+              getDoc(doc(db, 'memories', memoryData.id, 'vault', resolvedViewVaultId, 'live', 'state')).catch(() => null),
+            ]);
             if (vSnap.exists()) vaultData = vSnap.data();
-            // Keep edit session metadata in memory
+            liveSnap = lSnap;
             editVaultMeta = {
               dekB64: unlockedEdit.dek,
               editVaultId: editMat.vaultId,
@@ -1635,13 +1656,15 @@ const PasswordWall = ({ memoryData, onUnlock, isDarkMode }) => {
 
         if (dekKey && vaultData?.encryptedContent) {
           const privateContent = await decryptJson(vaultData.encryptedContent, dekKey);
-          // Merge latest encrypted quiz answers from live/state if present
-          try {
-            const liveSnap = await getDoc(doc(db, 'memories', memoryData.id, 'vault', resolvedViewVaultId, 'live', 'state'));
-            if (liveSnap.exists() && liveSnap.data()?.encryptedQuiz) {
+          if (liveSnap && liveSnap.exists() && liveSnap.data()?.encryptedQuiz) {
+            try {
               privateContent.quiz = await decryptJson(liveSnap.data().encryptedQuiz, dekKey);
-            }
-          } catch {}
+            } catch {}
+          }
+
+          // Start direct background music IMMEDIATELY on the blessed shared Audio element!
+          const firstTrackUrl = privateContent?.playlist?.[0]?.url;
+          if (firstTrackUrl) primeDirectAudioTrack(firstTrackUrl);
 
           resetRateLimit(bucket);
           onUnlock({
@@ -1674,6 +1697,8 @@ const PasswordWall = ({ memoryData, onUnlock, isDarkMode }) => {
 
     // --- Legacy v1 Unlock (Backward Compatibility) ---
     if (cleanInput === memoryData.password || (memoryData.editPassword && cleanInput === memoryData.editPassword)) {
+      const firstTrackUrl = memoryData?.playlist?.[0]?.url;
+      if (firstTrackUrl) primeDirectAudioTrack(firstTrackUrl);
       resetRateLimit(bucket);
       onUnlock();
     } else {
@@ -1720,9 +1745,9 @@ const MusicPlayer = ({ playlist, isDarkMode }) => {
     const [currentIndex, setCurrentIndex] = useState(0);
     const [isPlaying, setIsPlaying] = useState(true);
     const [progress, setProgress] = useState(0);
-    const audioRef = useRef(null);
     const ytPlayerRef = useRef(null);
-    const [ytLoaded, setYtLoaded] = useState(false);
+    const userPausedRef = useRef(false);
+    const [ytLoaded, setYtLoaded] = useState(() => Boolean(typeof window !== 'undefined' && window.YT && window.YT.Player));
 
     // Get current song data safely
     const currentSong = playlist && playlist.length > 0 ? playlist[currentIndex] : null;
@@ -1740,12 +1765,14 @@ const MusicPlayer = ({ playlist, isDarkMode }) => {
 
     const handleNext = () => {
         if (!playlist || playlist.length <= 1) return;
+        userPausedRef.current = false;
         setCurrentIndex((prev) => (prev + 1) % playlist.length);
         setIsPlaying(true);
     };
 
     const handlePrev = () => {
         if (!playlist || playlist.length <= 1) return;
+        userPausedRef.current = false;
         setCurrentIndex((prev) => (prev - 1 + playlist.length) % playlist.length);
         setIsPlaying(true);
     };
@@ -1754,19 +1781,19 @@ const MusicPlayer = ({ playlist, isDarkMode }) => {
     useEffect(() => {
         const handleControlMusic = (e) => {
             const { pause } = e.detail;
+            const audio = getSharedAudio();
             if (pause) {
                 if (isYouTube && ytPlayerRef.current && typeof ytPlayerRef.current.pauseVideo === 'function') {
                     ytPlayerRef.current.pauseVideo();
-                } else if (audioRef.current) {
-                    audioRef.current.pause();
+                } else if (audio) {
+                    audio.pause();
                 }
                 setIsPlaying(false);
-            } else {
-                // استئناف تلقائي
+            } else if (!userPausedRef.current) {
                 if (isYouTube && ytPlayerRef.current && typeof ytPlayerRef.current.playVideo === 'function') {
                     ytPlayerRef.current.playVideo();
-                } else if (audioRef.current) {
-                    audioRef.current.play().catch(err => console.log(err));
+                } else if (audio && songUrl) {
+                    audio.play().catch(() => {});
                 }
                 setIsPlaying(true);
             }
@@ -1774,24 +1801,35 @@ const MusicPlayer = ({ playlist, isDarkMode }) => {
 
         window.addEventListener('control-bg-music', handleControlMusic);
         return () => window.removeEventListener('control-bg-music', handleControlMusic);
-    }, [isYouTube]);
+    }, [isYouTube, songUrl]);
 
+    // Ensure YouTube IFrame API is detected immediately if already preloaded on PasswordWall
     useEffect(() => {
-        if (isYouTube && ytId) {
-            if (!window.YT) {
-                const tag = document.createElement('script');
-                tag.src = 'https://www.youtube.com/iframe_api';
-                const firstScriptTag = document.getElementsByTagName('script')[0];
-                firstScriptTag.parentNode.insertBefore(tag, firstScriptTag);
-                window.onYouTubeIframeAPIReady = () => setYtLoaded(true);
-            } else {
-                setYtLoaded(true);
-            }
+        if (!isYouTube || !ytId) return;
+        if (window.YT && window.YT.Player) {
+            setYtLoaded(true);
+            return;
         }
+        preloadYouTubeApi();
+        const prevReady = window.onYouTubeIframeAPIReady;
+        window.onYouTubeIframeAPIReady = () => {
+            if (typeof prevReady === 'function') prevReady();
+            setYtLoaded(true);
+        };
+        const poll = setInterval(() => {
+            if (window.YT && window.YT.Player) {
+                setYtLoaded(true);
+                clearInterval(poll);
+            }
+        }, 120);
+        return () => clearInterval(poll);
     }, [isYouTube, ytId]);
 
     useEffect(() => {
         if (ytLoaded && isYouTube && ytId) {
+            const audio = getSharedAudio();
+            if (audio && !audio.paused) audio.pause();
+
             if (ytPlayerRef.current && typeof ytPlayerRef.current.loadVideoById === 'function') {
                 ytPlayerRef.current.loadVideoById(ytId);
                 ytPlayerRef.current.playVideo();
@@ -1803,6 +1841,7 @@ const MusicPlayer = ({ playlist, isDarkMode }) => {
                     playerVars: { autoplay: 1, controls: 0, playsinline: 1 },
                     events: {
                         onReady: (e) => {
+                            try { e.target.unMute(); } catch {}
                             e.target.playVideo();
                             setIsPlaying(true);
                         },
@@ -1813,7 +1852,7 @@ const MusicPlayer = ({ playlist, isDarkMode }) => {
                                 if (playlist.length > 1) {
                                     handleNext();
                                 } else {
-                                    e.target.playVideo(); // Loop if only 1 song
+                                    e.target.playVideo();
                                 }
                             }
                         }
@@ -1823,38 +1862,110 @@ const MusicPlayer = ({ playlist, isDarkMode }) => {
         } else if (!isYouTube && ytPlayerRef.current && typeof ytPlayerRef.current.pauseVideo === 'function') {
             ytPlayerRef.current.pauseVideo();
         }
-    }, [ytLoaded, isYouTube, ytId, currentIndex]); // Update if song changes
+    }, [ytLoaded, isYouTube, ytId, currentIndex]);
 
+    // Direct Audio playback on the ALREADY-UNLOCKED shared Audio element (instant start, no restart!)
     useEffect(() => {
-        if (!isYouTube && audioRef.current && songUrl) {
-            audioRef.current.load();
-            const playPromise = audioRef.current.play();
-            if (playPromise !== undefined) {
-                playPromise.then(() => {
-                    setIsPlaying(true);
-                }).catch(e => {
-                    console.log("Autoplay blocked", e);
-                    setIsPlaying(false);
-                });
+        if (isYouTube || !songUrl) return;
+        const audio = getSharedAudio();
+        if (!audio) return;
+
+        const onTimeUpdate = () => {
+            if (audio.duration > 0) {
+                setProgress((audio.currentTime / audio.duration) * 100);
             }
+        };
+        const onEnded = () => {
+            if (playlist && playlist.length > 1) {
+                handleNext();
+            } else {
+                audio.currentTime = 0;
+                audio.play().catch(() => {});
+            }
+        };
+        const onPlay = () => setIsPlaying(true);
+        const onPause = () => setIsPlaying(false);
+
+        audio.addEventListener('timeupdate', onTimeUpdate);
+        audio.addEventListener('ended', onEnded);
+        audio.addEventListener('play', onPlay);
+        audio.addEventListener('pause', onPause);
+
+        if (audio.src !== songUrl) {
+            audio.src = songUrl;
+            audio.volume = 1;
         }
-    }, [songUrl, isYouTube, currentIndex]);
+        if (audio.paused && !userPausedRef.current) {
+            const playPromise = audio.play();
+            if (playPromise !== undefined) {
+                playPromise.then(() => setIsPlaying(true)).catch(() => setIsPlaying(false));
+            }
+        } else if (!audio.paused) {
+            setIsPlaying(true);
+        }
+
+        return () => {
+            audio.removeEventListener('timeupdate', onTimeUpdate);
+            audio.removeEventListener('ended', onEnded);
+            audio.removeEventListener('play', onPlay);
+            audio.removeEventListener('pause', onPause);
+        };
+    }, [songUrl, isYouTube, currentIndex, playlist?.length]);
+
+    // Pause shared audio when MusicPlayer unmounts (e.g. entering Client Editor)
+    useEffect(() => {
+        return () => {
+            const audio = getSharedAudio();
+            if (audio && !audio.paused) audio.pause();
+            if (ytPlayerRef.current && typeof ytPlayerRef.current.pauseVideo === 'function') {
+                try { ytPlayerRef.current.pauseVideo(); } catch {}
+            }
+        };
+    }, []);
+
+    // One-time gesture fallback: if an ultra-strict mobile browser paused autoplay, resume on first touch
+    useEffect(() => {
+        if (isPlaying || userPausedRef.current || !songUrl) return;
+        const resumeOnTouch = () => {
+            if (userPausedRef.current) return;
+            if (isYouTube && ytPlayerRef.current && typeof ytPlayerRef.current.playVideo === 'function') {
+                try { ytPlayerRef.current.unMute(); } catch {}
+                ytPlayerRef.current.playVideo();
+            } else if (!isYouTube) {
+                const audio = getSharedAudio();
+                if (audio && audio.paused) {
+                    audio.play().then(() => setIsPlaying(true)).catch(() => {});
+                }
+            }
+        };
+        window.addEventListener('pointerdown', resumeOnTouch, { once: true, passive: true });
+        window.addEventListener('touchstart', resumeOnTouch, { once: true, passive: true });
+        return () => {
+            window.removeEventListener('pointerdown', resumeOnTouch);
+            window.removeEventListener('touchstart', resumeOnTouch);
+        };
+    }, [isPlaying, isYouTube, songUrl]);
 
     const togglePlay = () => {
+        const audio = getSharedAudio();
         if (isYouTube && ytPlayerRef.current) {
-            if (isPlaying) ytPlayerRef.current.pauseVideo();
-            else ytPlayerRef.current.playVideo();
-        } else if (audioRef.current) {
-            if (isPlaying) audioRef.current.pause();
-            else audioRef.current.play().catch(e=>console.error(e));
+            if (isPlaying) {
+                userPausedRef.current = true;
+                ytPlayerRef.current.pauseVideo();
+            } else {
+                userPausedRef.current = false;
+                ytPlayerRef.current.playVideo();
+            }
+        } else if (audio) {
+            if (isPlaying) {
+                userPausedRef.current = true;
+                audio.pause();
+            } else {
+                userPausedRef.current = false;
+                audio.play().catch(() => {});
+            }
         }
         setIsPlaying(!isPlaying);
-    };
-
-    const handleTimeUpdate = () => {
-        if (!isYouTube && audioRef.current) {
-            setProgress((audioRef.current.currentTime / audioRef.current.duration) * 100);
-        }
     };
 
     useEffect(() => {
@@ -1866,7 +1977,7 @@ const MusicPlayer = ({ playlist, isDarkMode }) => {
                     const duration = ytPlayerRef.current.getDuration();
                     if (duration > 0) setProgress((current / duration) * 100);
                 } catch (e) {}
-            } , 1000);
+            }, 1000);
         }
         return () => clearInterval(interval);
     }, [isYouTube, isPlaying]);
@@ -1875,12 +1986,13 @@ const MusicPlayer = ({ playlist, isDarkMode }) => {
         const rect = e.currentTarget.getBoundingClientRect();
         const clickX = e.clientX - rect.left;
         const percent = Math.max(0, Math.min(100, (clickX / rect.width) * 100));
+        const audio = getSharedAudio();
 
         if (isYouTube && ytPlayerRef.current && typeof ytPlayerRef.current.getDuration === 'function') {
             const duration = ytPlayerRef.current.getDuration();
             ytPlayerRef.current.seekTo((percent / 100) * duration, true);
-        } else if (audioRef.current && audioRef.current.duration) {
-            audioRef.current.currentTime = (percent / 100) * audioRef.current.duration;
+        } else if (audio && audio.duration) {
+            audio.currentTime = (percent / 100) * audio.duration;
         }
         setProgress(percent);
     };
@@ -1895,7 +2007,7 @@ const MusicPlayer = ({ playlist, isDarkMode }) => {
                     className="w-12 h-12 rounded-full border-2 border-white/20 overflow-hidden relative shrink-0 shadow-lg"
                     style={{ animation: 'spin 8s linear infinite', animationPlayState: isPlaying ? 'running' : 'paused' }}
                 >
-                    <img src={image || "https://images.unsplash.com/photo-1470225620780-dba8ba36b745?w=150&q=80"} className="w-full h-full object-cover" />
+                    <img src={sanitizeMediaUrl(image) || "https://images.unsplash.com/photo-1470225620780-dba8ba36b745?w=150&q=80"} className="w-full h-full object-cover" />
                     <div className="absolute inset-0 bg-black/20 rounded-full flex items-center justify-center"><div className="w-3 h-3 bg-black rounded-full border border-white/30"></div></div>
                 </div>
                 <div className="flex-1 min-w-0 pr-2">
@@ -1934,7 +2046,7 @@ const MusicPlayer = ({ playlist, isDarkMode }) => {
                 </div>
             </div>
             
-            {isYouTube ? <div id="yt-player-container" className="hidden"></div> : <audio ref={audioRef} autoPlay src={songUrl} onEnded={() => { if(playlist.length > 1) handleNext(); else { audioRef.current.currentTime=0; audioRef.current.play();} }} onTimeUpdate={handleTimeUpdate}/>}
+            {isYouTube && <div id="yt-player-container" className="hidden"></div>}
             <style>{`@keyframes marquee { 0% { transform: translateX(100%); } 100% { transform: translateX(-100%); } } .animate-marquee { animation: marquee 10s linear infinite; }`}</style>
         </div>
     );
@@ -2645,8 +2757,7 @@ const MemoryView = ({ data, vaultSession = null, isDarkMode, onEditClick, onQuiz
           />
       )}
 
-      {/* Music Playlist Player added here */}
-      <MusicPlayer playlist={data.playlist} isDarkMode={isDarkMode} />
+      {/* MusicPlayer is mounted persistently in App.jsx so audio starts immediately on unlock without restarting */}
 
       {/* 🎮 زر الدخول لصالة الألعاب (يظهر فقط إذا كانت الميزة مفعلة للعميل) */}
       {data.allowGames && (
@@ -2808,5 +2919,5 @@ const MemoryView = ({ data, vaultSession = null, isDarkMode, onEditClick, onQuiz
   );
 };
 
-export { PasswordWall, QuizGame };
+export { PasswordWall, QuizGame, MusicPlayer };
 export default MemoryView;

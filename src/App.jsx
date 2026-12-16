@@ -24,6 +24,7 @@ import {
   encryptJson,
   markMemoryUnlockedInSession,
 } from './utils/security.js';
+import { preloadYouTubeApi } from './utils/audioEngine.js';
 
 // Lazy load main pages
 const PortfolioLanding = lazy(() => import('./pages/Portfolio.jsx'));
@@ -32,6 +33,7 @@ const MemoryEditor = lazy(() => import('./pages/MemoryEditor.jsx'));
 const MemoryView = lazy(() => import('./pages/MemoryView.jsx'));
 const PasswordWall = lazy(() => import('./pages/MemoryView.jsx').then((m) => ({ default: m.PasswordWall })));
 const QuizGame = lazy(() => import('./pages/MemoryView.jsx').then((m) => ({ default: m.QuizGame })));
+const MusicPlayer = lazy(() => import('./pages/MemoryView.jsx').then((m) => ({ default: m.MusicPlayer })));
 
 // ============================================================================
 // Verify that the currently signed-in Firebase user is an active Admin
@@ -372,10 +374,8 @@ const App = () => {
       const docSnap = await getDoc(doc(db, 'memories', id));
       if (docSnap.exists() && !docSnap.data().isArchived) {
         setMemoryData({ id: docSnap.id, ...docSnap.data() });
-        setTimeout(() => {
-          setIsLoading(false);
-          setRoute('viewer');
-        }, 1200);
+        setIsLoading(false);
+        setRoute('viewer');
       } else {
         setIsLoading(false);
         setRoute('portfolio');
@@ -387,6 +387,12 @@ const App = () => {
   }, []);
 
   useEffect(() => {
+    // Preload MemoryView chunk + YouTube API in parallel with auth/fetch for instant rendering & audio
+    if (initialId) {
+      import('./pages/MemoryView.jsx').catch(() => {});
+      preloadYouTubeApi();
+    }
+
     const initializeAppAuth = async () => {
       if (auth) {
         try {
@@ -476,33 +482,6 @@ const App = () => {
     const unansweredQuiz = memoryData?.quiz?.filter((q) => !q.answer || q.answer.trim() === '') || [];
     const isQuizBeforePage = !memoryData.quizMode || memoryData.quizMode === 'before_page';
 
-    if (isQuizBeforePage && unansweredQuiz.length > 0 && !isQuizCompleted && !clientEditing) {
-      return (
-        <Suspense fallback={<LoadingScreen text={memoryData?.loadingText || 'جاري التحميل'} />}>
-          <QuizGame
-            quiz={unansweredQuiz}
-            fullQuiz={memoryData.quiz}
-            memoryId={memoryId}
-            introMessage={memoryData.quizIntroMessage}
-            animationType={memoryData.backgroundAnimation}
-            onComplete={async (updatedFullQuiz) => {
-              setIsQuizCompleted(true);
-              setTimeout(
-                () =>
-                  document
-                    .getElementById('quiz-section')
-                    ?.scrollIntoView({ behavior: 'smooth', block: 'center' }),
-                500
-              );
-              await saveQuizAnswers(updatedFullQuiz);
-            }}
-            isDarkMode={isDarkMode}
-            themeColors={memoryData.themeColors}
-          />
-        </Suspense>
-      );
-    }
-
     if (clientEditing) {
       return (
         <Suspense fallback={<LoadingScreen text="جاري التحميل" />}>
@@ -530,20 +509,46 @@ const App = () => {
       );
     }
 
+    const showQuizBeforePage = isQuizBeforePage && unansweredQuiz.length > 0 && !isQuizCompleted;
+
     return (
-      <Suspense fallback={<LoadingScreen text="جاري التحميل" />}>
-        <MemoryView
-          data={memoryData}
-          vaultSession={vaultSession}
-          isDarkMode={isDarkMode}
-          onEditClick={(editSessionOverride) => {
-            if (editSessionOverride) {
-              setVaultSession((prev) => ({ ...(prev || {}), ...editSessionOverride }));
-            }
-            setClientEditing(true);
-          }}
-          onQuizComplete={saveQuizAnswers}
-        />
+      <Suspense fallback={<LoadingScreen text={memoryData?.loadingText || 'جاري التحميل'} />}>
+        {showQuizBeforePage ? (
+          <QuizGame
+            quiz={unansweredQuiz}
+            fullQuiz={memoryData.quiz}
+            memoryId={memoryId}
+            introMessage={memoryData.quizIntroMessage}
+            animationType={memoryData.backgroundAnimation}
+            onComplete={async (updatedFullQuiz) => {
+              setIsQuizCompleted(true);
+              setTimeout(
+                () =>
+                  document
+                    .getElementById('quiz-section')
+                    ?.scrollIntoView({ behavior: 'smooth', block: 'center' }),
+                500
+              );
+              await saveQuizAnswers(updatedFullQuiz);
+            }}
+            isDarkMode={isDarkMode}
+            themeColors={memoryData.themeColors}
+          />
+        ) : (
+          <MemoryView
+            data={memoryData}
+            vaultSession={vaultSession}
+            isDarkMode={isDarkMode}
+            onEditClick={(editSessionOverride) => {
+              if (editSessionOverride) {
+                setVaultSession((prev) => ({ ...(prev || {}), ...editSessionOverride }));
+              }
+              setClientEditing(true);
+            }}
+            onQuizComplete={saveQuizAnswers}
+          />
+        )}
+        <MusicPlayer playlist={memoryData?.playlist} isDarkMode={isDarkMode} />
       </Suspense>
     );
   }
