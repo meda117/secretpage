@@ -275,6 +275,8 @@ export async function buildEncryptedMemoryBundle({
         dek: dekB64,
         viewVaultId: viewMat.vaultId,
         editToken,
+        password: String(viewPassword || '').trim(),
+        editPassword: String(editPassword || '').trim(),
       },
       editMat.kek
     );

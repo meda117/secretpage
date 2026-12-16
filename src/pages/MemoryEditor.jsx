@@ -6,7 +6,16 @@ import { Heart, Music, Image as ImageIcon, Calendar, Lock, X, Play, Pause, SkipF
 import { db, auth } from '../config/firebase.js';
 import { CLOUDINARY_CLOUD_NAME, CLOUDINARY_UPLOAD_PRESET, getOptimizedUrl, ICON_LIBRARY, ANIMATION_TYPES, PREDEFINED_THEMES } from '../utils/helpers.js';
 import { AnimatedCounter, DynamicBackground, LoadingScreen, AutoPlayVideo, ScrollReveal, CustomFileUpload } from '../components/SharedUI.jsx';
-import { buildEncryptedMemoryBundle, splitMemoryPayload, encryptJson, generateStrongPassword, validateUploadFile } from '../utils/security.js';
+import {
+  buildEncryptedMemoryBundle,
+  splitMemoryPayload,
+  encryptJson,
+  generateStrongPassword,
+  validateUploadFile,
+  derivePasswordMaterial,
+  generateRandomHex,
+  sha256Hex,
+} from '../utils/security.js';
 
 // Component for adjusting image visible part natively
 const ImagePositioner = ({ src, pos, setPos, type }) => {
@@ -166,7 +175,9 @@ const MemoryEditor = ({ onCancel, onSave, isDarkMode, initialData, isClientMode 
             secretButtonLabel: initialData.secretButtonLabel || '',
             secretModalTitle: initialData.secretModalTitle || '',
             loadingText: initialData.loadingText || 'جاري التحميل ✨',
-            portfolioTitle: initialData.portfolioTitle || ''
+            portfolioTitle: initialData.portfolioTitle || '',
+            password: initialData.password || vaultSession?.currentPassword || '',
+            editPassword: initialData.editPassword || vaultSession?.currentEditPassword || ''
         });
     }
     if(auth) {
@@ -174,7 +185,7 @@ const MemoryEditor = ({ onCancel, onSave, isDarkMode, initialData, isClientMode 
             setAuthState({ connected: true, user });
         });
     }
-  }, [initialData]);
+  }, [initialData, vaultSession]);
 
   const uploadToCloudinary = async (file, field, onProgress) => {
       if (!file) return;
@@ -344,9 +355,9 @@ const MemoryEditor = ({ onCancel, onSave, isDarkMode, initialData, isClientMode 
                 return;
             }
 
-            // --- v2 Encrypted Vault Client Edit (Server-Verified Atomic Batch) ---
+            // --- v2 Encrypted Vault Client Edit (Server-Verified Atomic Batch + Password Rotation + Admin Sync) ---
             if (initialData?.securityVersion === 2) {
-                if (!vaultSession?.dekKey || !vaultSession?.editToken || !vaultSession?.viewVaultId || !auth?.currentUser) {
+                if (!vaultSession?.dekKey || !vaultSession?.dekB64 || !vaultSession?.editToken || !vaultSession?.viewVaultId || !auth?.currentUser) {
                     alert("⚠️ انتهت صلاحية جلسة التعديل الآمنة. يرجى إدخال كلمة مرور التعديل مرة أخرى.");
                     setSaving(false);
                     return;
@@ -355,25 +366,159 @@ const MemoryEditor = ({ onCancel, onSave, isDarkMode, initialData, isClientMode 
                     const { privateContent } = splitMemoryPayload(payload);
                     const encryptedContent = await encryptJson(privateContent, vaultSession.dekKey);
 
+                    const oldViewVaultId = vaultSession.viewVaultId;
+                    const oldEditVaultId = vaultSession.editVaultId;
+                    const currentEditToken = vaultSession.editToken;
+                    const prevPassword = String(vaultSession.currentPassword || '').trim();
+                    const prevEditPassword = String(vaultSession.currentEditPassword || '').trim();
+
+                    const enteredPassword = String(payload.password || '').trim();
+                    const enteredEditPassword = String(payload.editPassword || '').trim();
+
+                    const isChangingViewPass = Boolean(enteredPassword) && enteredPassword !== prevPassword;
+                    const isChangingEditPass = Boolean(enteredEditPassword) && enteredEditPassword !== prevEditPassword;
+
+                    let finalViewVaultId = oldViewVaultId;
+                    let newViewVaultDoc = null;
+                    let preservedLiveState = null;
+
+                    if (isChangingViewPass) {
+                        if (!initialData.viewSalt) {
+                            throw new Error("بيانات التشفير غير مكتملة لتغيير كلمة مرور المشاهدة.");
+                        }
+                        const newViewMat = await derivePasswordMaterial(enteredPassword, initialData.viewSalt, targetId, 'view');
+                        finalViewVaultId = newViewMat.vaultId;
+                        const wrappedDekForView = await encryptJson({ dek: vaultSession.dekB64 }, newViewMat.kek);
+                        newViewVaultDoc = {
+                            v: 2,
+                            wrappedDek: wrappedDekForView,
+                            encryptedContent,
+                            hasEditPassword: true,
+                            updatedAt: serverTimestamp(),
+                        };
+
+                        // Preserve existing encrypted chat, quiz, presence, and chatBg when moving vault
+                        try {
+                            const oldLiveSnap = await getDoc(doc(db, "memories", targetId, "vault", oldViewVaultId, "live", "state"));
+                            if (oldLiveSnap.exists()) {
+                                preservedLiveState = oldLiveSnap.data();
+                            }
+                        } catch {}
+                    }
+
+                    let finalEditVaultId = oldEditVaultId;
+                    let finalEditToken = currentEditToken;
+                    let newEditVaultDoc = null;
+                    const finalPasswordForRecord = enteredPassword || prevPassword;
+                    const finalEditPasswordForRecord = enteredEditPassword || prevEditPassword;
+                    const needsEditVaultUpdate = isChangingEditPass || finalViewVaultId !== oldViewVaultId;
+
+                    if (needsEditVaultUpdate) {
+                        if (!initialData.editSalt || !finalEditPasswordForRecord) {
+                            throw new Error("بيانات التشفير غير مكتملة لتحديث كلمة مرور التعديل.");
+                        }
+                        if (isChangingEditPass) {
+                            finalEditToken = generateRandomHex(32);
+                        }
+                        const newEditMat = await derivePasswordMaterial(finalEditPasswordForRecord, initialData.editSalt, targetId, 'edit');
+                        finalEditVaultId = newEditMat.vaultId;
+                        const wrappedEditBundle = await encryptJson(
+                            {
+                                dek: vaultSession.dekB64,
+                                viewVaultId: finalViewVaultId,
+                                editToken: finalEditToken,
+                                password: finalPasswordForRecord,
+                                editPassword: finalEditPasswordForRecord,
+                            },
+                            newEditMat.kek
+                        );
+                        newEditVaultDoc = {
+                            v: 2,
+                            wrapped: wrappedEditBundle,
+                            updatedAt: serverTimestamp(),
+                        };
+                    }
+
                     const batch = writeBatch(db);
-                    // Step 1: Write proof to write-only _edit_sessions/{uid} verified by Firestore Rules against _meta/security
+
+                    // Step 1: Write proof to write-only _edit_sessions/{uid} verified against pre-batch _meta/security
                     batch.set(doc(db, "memories", targetId, "_edit_sessions", auth.currentUser.uid), {
-                        editToken: vaultSession.editToken,
+                        editToken: currentEditToken,
                         updatedAt: serverTimestamp(),
                     });
-                    // Step 2: Atomically update encrypted vault content (Rules check getAfter(_edit_sessions))
-                    batch.update(doc(db, "memories", targetId, "vault", vaultSession.viewVaultId), {
-                        encryptedContent,
+
+                    // Step 2: Update or rotate the encrypted view vault (+ live state migration if viewPassword changed)
+                    if (finalViewVaultId !== oldViewVaultId && newViewVaultDoc) {
+                        batch.set(doc(db, "memories", targetId, "vault", finalViewVaultId), newViewVaultDoc);
+                        batch.set(
+                            doc(db, "memories", targetId, "vault", finalViewVaultId, "live", "state"),
+                            {
+                                ...(preservedLiveState || { v: 2, encryptedChatMessages: [], chatBg: '', chatBgOpacity: 0.2, chatBgPosition: { x: 50, y: 50 }, chatPresence: {}, pagePresence: {}, rtcCall: null }),
+                                updatedAt: serverTimestamp(),
+                            }
+                        );
+                        batch.delete(doc(db, "memories", targetId, "vault", oldViewVaultId, "live", "state"));
+                        batch.delete(doc(db, "memories", targetId, "vault", oldViewVaultId));
+                    } else {
+                        batch.update(doc(db, "memories", targetId, "vault", oldViewVaultId), {
+                            encryptedContent,
+                            updatedAt: serverTimestamp(),
+                        });
+                    }
+
+                    // Step 3: Update or rotate edit_vault & _meta/security if either password changed
+                    if (needsEditVaultUpdate && newEditVaultDoc && finalEditVaultId) {
+                        batch.set(doc(db, "memories", targetId, "edit_vault", finalEditVaultId), newEditVaultDoc);
+                        if (oldEditVaultId && oldEditVaultId !== finalEditVaultId) {
+                            batch.delete(doc(db, "memories", targetId, "edit_vault", oldEditVaultId));
+                        }
+                        const finalEditTokenHash = await sha256Hex(finalEditToken);
+                        batch.update(doc(db, "memories", targetId, "_meta", "security"), {
+                            viewVaultId: finalViewVaultId,
+                            editVaultId: finalEditVaultId,
+                            editTokenHash: finalEditTokenHash,
+                            updatedAt: serverTimestamp(),
+                        });
+                    }
+
+                    // Step 4: Sync visual theme to public shell so login/loading screens match immediately
+                    batch.update(doc(db, "memories", targetId), {
+                        backgroundAnimation: privateContent.backgroundAnimation || 'classic',
+                        themeColors: privateContent.themeColors || { start: '#0f172a', end: '#020617', accent: '#f43f5e' },
                         updatedAt: serverTimestamp(),
                     });
+
+                    // Step 5: Write-only sync to admin_memories so Admin Dashboard stays 100% up-to-date
+                    const adminSyncPayload = {
+                        recipientName: privateContent.recipientName || '',
+                        senderName: privateContent.senderName || '',
+                        viewVaultId: finalViewVaultId,
+                        editVaultId: finalEditVaultId || '',
+                        editToken: finalEditToken,
+                        updatedAt: serverTimestamp(),
+                    };
+                    if (finalPasswordForRecord) adminSyncPayload.password = finalPasswordForRecord;
+                    if (finalEditPasswordForRecord) adminSyncPayload.editPassword = finalEditPasswordForRecord;
+                    batch.update(doc(db, "admin_memories", targetId), adminSyncPayload);
+
                     await batch.commit();
 
+                    const updatedVaultSession = {
+                        ...vaultSession,
+                        viewVaultId: finalViewVaultId,
+                        editVaultId: finalEditVaultId,
+                        editToken: finalEditToken,
+                        currentPassword: finalPasswordForRecord,
+                        currentEditPassword: finalEditPasswordForRecord,
+                    };
+
                     alert("تم حفظ التعديلات المشفرة بنجاح! ✨🛡️\nالرابط الخاص بك (والـ QR Code) سيظل كما هو ولن يتغير أبداً.");
-                    onSave({ ...initialData, ...privateContent, id: targetId });
+                    onSave({ ...initialData, ...privateContent, id: targetId }, updatedVaultSession);
                     return;
                 } catch (err) {
+                    console.error("Client v2 Save Error:", err);
                     if (err?.code?.includes('permission-denied') || err?.message?.toLowerCase().includes('permission')) {
-                        alert("⚠️ تم رفض الحفظ من سيرفر الحماية (Firebase). تأكد من صحة كلمة مرور التعديل.");
+                        alert("⚠️ تم رفض الحفظ من سيرفر الحماية (Firebase). يرجى التأكد من نشر آخر نسخة من قواعد firestore.rules.");
                     } else {
                         alert("خطأ في الحفظ: " + err.message);
                     }
@@ -563,7 +708,7 @@ const MemoryEditor = ({ onCancel, onSave, isDarkMode, initialData, isClientMode 
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                         <div>
                             <label className="text-[10px] font-black uppercase tracking-widest opacity-50 mb-2 block">للمشاهدة (تُرسل للحبيب)</label>
-                            <input value={formData.password} onChange={e=>setFormData({...formData, password: e.target.value})} className="w-full bg-white/5 border border-white/10 p-4 rounded-xl text-center text-xl font-mono tracking-widest font-black focus:border-indigo-500 outline-none transition" placeholder="****" />
+                            <input value={formData.password} onChange={e=>setFormData({...formData, password: e.target.value})} className="w-full bg-white/5 border border-white/10 p-4 rounded-xl text-center text-xl font-mono tracking-widest font-black focus:border-indigo-500 outline-none transition" placeholder={isClientMode && initialData?.securityVersion === 2 && !vaultSession?.currentPassword ? "اكتب باسورد جديد للتغيير" : "****"} />
                         </div>
                         <div>
                             <label className="text-[10px] font-black uppercase tracking-widest text-indigo-400 opacity-80 mb-2 block">للتعديل (خاصة بالراسل)</label>

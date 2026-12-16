@@ -17,7 +17,9 @@ rules_version = '2';
 // Collection: /admin_memories/{memoryId}
 // Document ID: matches /memories/{memoryId}
 // Fields: Sensitive admin index record (passwords, DEK, editToken, vault IDs).
-// Access: Strictly Admin-only read & write.
+// Access: Admin-only read/create/delete. Write-only client `update` of bounded
+//   sync fields (recipientName, senderName, password, editPassword, viewVaultId,
+//   editVaultId, editToken, updatedAt) ONLY with atomic edit proof.
 //
 // Collection: /settings/{docId}
 // Document ID: 'website' (public business branding & social links)
@@ -50,29 +52,35 @@ rules_version = '2';
 //   loginButtonText, backgroundAnimation, themeColors, loadingText,
 //   allowChat, allowVoiceCall, allowAppInstall, allowGames, viewSalt,
 //   editSalt, hasEditPassword, createdAt, updatedAt).
-//   For v2 docs, ONLY Admin can update. Legacy v1 docs (!= 2) allow bounded
-//   client updates while locking all protected admin/security/password fields.
+//   For v2 docs, Admin can update any field; clients with atomic edit proof may
+//   ONLY sync visual theme fields (backgroundAnimation, themeColors, updatedAt).
+//   Legacy v1 docs (!= 2) allow bounded client updates while locking all
+//   protected admin/security/password fields.
 //
 // Subcollection: /memories/{memoryId}/_meta/{docId}
 // Document ID: 'security'
-// Fields: v, viewVaultId, editVaultId, editTokenHash (64-char lowercase SHA-256 hex)
-// Access: Admin-only read/write; read internally by Rules via get().
+// Fields: v, viewVaultId, editVaultId, editTokenHash (64-char lowercase SHA-256 hex), updatedAt
+// Access: Admin-only read/create/delete; read internally by Rules via get().
+//   Write-only client `update` on docId == 'security' ONLY with atomic edit proof
+//   for password/token rotation (viewVaultId, editVaultId, editTokenHash, updatedAt).
 //
 // Subcollection: /memories/{memoryId}/_edit_sessions/{uid}
 // Document ID: request.auth.uid (write-only atomic proof doc)
 // Fields:
-//   - editToken: string (required, 64 chars, SHA-256 hex must match _meta/security.editTokenHash)
+//   - editToken: string (required, 64 chars, SHA-256 hex must match pre-batch _meta/security.editTokenHash)
 //   - updatedAt: timestamp (required, == request.time)
 // Access: Admin-only read/delete; client create/update only for own uid with valid proof.
 //
 // Subcollection: /memories/{memoryId}/vault/{vaultId}
 // Document ID: 64-char lowercase hex PBKDF2-derived unguessable vault ID
 // Fields:
-//   - v: int (2, immutable for clients)
-//   - wrappedDek: map (immutable for clients)
-//   - encryptedContent: map { v: 2, iv: string, ct: string } (updatable with atomic edit proof)
-//   - hasEditPassword: bool (immutable for clients)
-//   - updatedAt: timestamp (== request.time on client update)
+//   - v: int (2, immutable on update)
+//   - wrappedDek: map { v: 2, iv: string, ct: string (<=2048) } (immutable on update)
+//   - encryptedContent: map { v: 2, iv: string, ct: string (<=900000) }
+//   - hasEditPassword: bool (true on client create; immutable on update)
+//   - updatedAt: timestamp (== request.time on client create/update)
+// Access: Admin-only list; client `get` by exact 64-hex ID; client create/update/delete
+//   ONLY with atomic edit proof (supports content edits and view password rotation).
 //
 // Subcollection: /memories/{memoryId}/vault/{vaultId}/live/{docId}
 // Document ID: 'state'
@@ -87,11 +95,15 @@ rules_version = '2';
 //   - pagePresence: map (max 50 entries)
 //   - rtcCall: map or null
 //   - updatedAt: timestamp
+// Access: Admin-only list; client get/create/update when vault exists (or create
+//   atomically with new vault + edit proof during rotation); client delete ONLY
+//   with atomic edit proof.
 //
 // Subcollection: /memories/{memoryId}/edit_vault/{editVaultId}
 // Document ID: 64-char lowercase hex PBKDF2-derived unguessable edit vault ID
-// Fields: v, wrapped (AES-256-GCM wrapped DEK + viewVaultId + editToken), updatedAt
-// Access: Admin-only list/create/update/delete; client `get` only by exact 64-hex ID.
+// Fields: v (2), wrapped (AES-256-GCM envelope <=4096 chars), updatedAt (== request.time)
+// Access: Admin-only list; client `get` only by exact 64-hex ID; client
+//   create/update/delete ONLY with atomic edit proof (supports password rotation).
 //
 // Collection: /game_rooms/{roomId}
 // Document ID: ^[A-Za-z0-9_-]{6,64}_ajnek$
@@ -237,22 +249,117 @@ service cloud.firestore {
              ]);
     }
 
+    function isValidThemeColors(colors) {
+      return colors is map &&
+             colors.keys().hasOnly(['start', 'end', 'accent']) &&
+             (!('start' in colors) || (colors.start is string && colors.start.size() <= 32)) &&
+             (!('end' in colors) || (colors.end is string && colors.end.size() <= 32)) &&
+             (!('accent' in colors) || (colors.accent is string && colors.accent.size() <= 32));
+    }
+
+    function isValidV2MemoryThemeUpdate(memoryId, data) {
+      return isSignedIn() &&
+             resource.data.get('securityVersion', 1) == 2 &&
+             resource.data.get('isArchived', false) != true &&
+             request.resource.data.diff(resource.data).affectedKeys().hasOnly(['backgroundAnimation', 'themeColors', 'updatedAt']) &&
+             'backgroundAnimation' in data && data.backgroundAnimation is string && data.backgroundAnimation.size() <= 40 &&
+             'themeColors' in data && isValidThemeColors(data.themeColors) &&
+             'updatedAt' in data && data.updatedAt == request.time &&
+             isValidEditProof(memoryId);
+    }
+
+    function isValidAdminMemoryClientSync(memoryId, data) {
+      return isSignedIn() &&
+             request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+               'recipientName', 'senderName', 'password', 'editPassword',
+               'viewVaultId', 'editVaultId', 'editToken', 'updatedAt'
+             ]) &&
+             'recipientName' in data && data.recipientName is string && data.recipientName.size() <= 120 &&
+             'senderName' in data && data.senderName is string && data.senderName.size() <= 120 &&
+             (!('password' in request.resource.data.diff(resource.data).affectedKeys()) ||
+               ('password' in data && data.password is string && data.password.size() >= 1 && data.password.size() <= 100)) &&
+             (!('editPassword' in request.resource.data.diff(resource.data).affectedKeys()) ||
+               ('editPassword' in data && data.editPassword is string && data.editPassword.size() >= 1 && data.editPassword.size() <= 100)) &&
+             'viewVaultId' in data && isValidVaultId(data.viewVaultId) &&
+             'editVaultId' in data && isValidVaultId(data.editVaultId) &&
+             'editToken' in data && data.editToken is string && data.editToken.size() == 64 &&
+             'updatedAt' in data && data.updatedAt == request.time &&
+             memoryActive(memoryId) &&
+             isValidEditProof(memoryId);
+    }
+
+    function isValidMetaSecurityClientUpdate(memoryId, docId, data) {
+      return docId == 'security' &&
+             isSignedIn() &&
+             request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+               'viewVaultId', 'editVaultId', 'editTokenHash', 'updatedAt'
+             ]) &&
+             'viewVaultId' in data && isValidVaultId(data.viewVaultId) &&
+             'editVaultId' in data && isValidVaultId(data.editVaultId) &&
+             'editTokenHash' in data && isValidVaultId(data.editTokenHash) &&
+             'updatedAt' in data && data.updatedAt == request.time &&
+             memoryActive(memoryId) &&
+             isValidEditProof(memoryId);
+    }
+
     function isValidEditSessionWrite(memoryId, uid) {
       return isOwner(uid) &&
-             memoryActive(memoryId) &&
              hasOnlyAllowedFields(['editToken', 'updatedAt']) &&
              hasRequiredFields(['editToken', 'updatedAt']) &&
              request.resource.data.updatedAt == request.time &&
+             memoryActive(memoryId) &&
              isValidEditToken(memoryId, request.resource.data.editToken);
+    }
+
+    function isValidVaultClientCreate(memoryId, vaultId, data) {
+      return isSignedIn() &&
+             isValidVaultId(vaultId) &&
+             hasOnlyAllowedFields(['v', 'wrappedDek', 'encryptedContent', 'hasEditPassword', 'updatedAt']) &&
+             hasRequiredFields(['v', 'wrappedDek', 'encryptedContent', 'hasEditPassword', 'updatedAt']) &&
+             data.v == 2 &&
+             isValidEncryptedEnvelope(data.wrappedDek, 2048) &&
+             isValidEncryptedEnvelope(data.encryptedContent, 900000) &&
+             data.hasEditPassword == true &&
+             data.updatedAt == request.time &&
+             memoryActive(memoryId) &&
+             isValidEditProof(memoryId);
     }
 
     function isValidVaultClientUpdate(memoryId, vaultId) {
       return isSignedIn() &&
              isValidVaultId(vaultId) &&
-             memoryActive(memoryId) &&
              request.resource.data.diff(resource.data).affectedKeys().hasOnly(['encryptedContent', 'updatedAt']) &&
+             'encryptedContent' in request.resource.data &&
              isValidEncryptedEnvelope(request.resource.data.encryptedContent, 900000) &&
+             'updatedAt' in request.resource.data &&
              request.resource.data.updatedAt == request.time &&
+             memoryActive(memoryId) &&
+             isValidEditProof(memoryId);
+    }
+
+    function isValidVaultClientDelete(memoryId, vaultId) {
+      return isSignedIn() &&
+             isValidVaultId(vaultId) &&
+             memoryActive(memoryId) &&
+             isValidEditProof(memoryId);
+    }
+
+    function isValidEditVaultClientWrite(memoryId, editVaultId, data) {
+      return isSignedIn() &&
+             isValidVaultId(editVaultId) &&
+             hasOnlyAllowedFields(['v', 'wrapped', 'updatedAt']) &&
+             hasRequiredFields(['v', 'wrapped', 'updatedAt']) &&
+             data.v == 2 &&
+             isValidEncryptedEnvelope(data.wrapped, 4096) &&
+             data.updatedAt == request.time &&
+             memoryActive(memoryId) &&
+             isValidEditProof(memoryId);
+    }
+
+    function isValidEditVaultClientDelete(memoryId, editVaultId) {
+      return isSignedIn() &&
+             isValidVaultId(editVaultId) &&
+             memoryActive(memoryId) &&
              isValidEditProof(memoryId);
     }
 
@@ -280,13 +387,8 @@ service cloud.firestore {
               (!('timestamp' in rtc) || rtc.timestamp is number));
     }
 
-    function isValidLiveStateWrite(memoryId, vaultId, docId, data) {
-      return isSignedIn() &&
-             isValidVaultId(vaultId) &&
-             docId == 'state' &&
-             memoryActive(memoryId) &&
-             vaultExists(memoryId, vaultId) &&
-             hasOnlyAllowedFields([
+    function isValidLiveStateData(data) {
+      return hasOnlyAllowedFields([
                'v', 'encryptedChatMessages', 'encryptedQuiz',
                'chatBg', 'chatBgOpacity', 'chatBgPosition',
                'chatPresence', 'pagePresence', 'rtcCall', 'updatedAt'
@@ -306,6 +408,36 @@ service cloud.firestore {
              (!('pagePresence' in data) || (data.pagePresence is map && data.pagePresence.size() <= 50)) &&
              (!('rtcCall' in data) || isValidRtcCall(data.rtcCall)) &&
              (!('updatedAt' in data) || data.updatedAt is timestamp);
+    }
+
+    function isValidLiveStateCreate(memoryId, vaultId, docId, data) {
+      return isSignedIn() &&
+             isValidVaultId(vaultId) &&
+             docId == 'state' &&
+             isValidLiveStateData(data) &&
+             memoryActive(memoryId) &&
+             (
+               vaultExists(memoryId, vaultId) ||
+               (existsAfter(/databases/$(database)/documents/memories/$(memoryId)/vault/$(vaultId)) &&
+                isValidEditProof(memoryId))
+             );
+    }
+
+    function isValidLiveStateUpdate(memoryId, vaultId, docId, data) {
+      return isSignedIn() &&
+             isValidVaultId(vaultId) &&
+             docId == 'state' &&
+             isValidLiveStateData(data) &&
+             memoryActive(memoryId) &&
+             vaultExists(memoryId, vaultId);
+    }
+
+    function isValidLiveStateDelete(memoryId, vaultId, docId) {
+      return isSignedIn() &&
+             isValidVaultId(vaultId) &&
+             docId == 'state' &&
+             memoryActive(memoryId) &&
+             isValidEditProof(memoryId);
     }
 
     function isValidGamePlayer(player) {
@@ -344,7 +476,10 @@ service cloud.firestore {
     // 2. Admin-Only Memory Index (/admin_memories/{memoryId})
     // =========================================================================
     match /admin_memories/{memoryId} {
-      allow read, write: if isAdmin();
+      // Strictly zero client read/list/create/delete access.
+      allow read, create, delete: if isAdmin();
+      // Write-only bounded sync for authenticated v2 editors with valid edit proof.
+      allow update: if isAdmin() || isValidAdminMemoryClientSync(memoryId, request.resource.data);
     }
 
     // =========================================================================
@@ -378,12 +513,16 @@ service cloud.firestore {
       allow list: if isAdmin();
       allow get: if isAdmin() || (isSignedIn() && resource.data.get('isArchived', false) != true);
       allow create, delete: if isAdmin();
-      // v2 docs: Admin-only update. Legacy v1 docs: protected fields locked.
-      allow update: if isAdmin() || isValidLegacyV1MemoryUpdate();
+      // v2 docs: Admin or proof-verified visual theme sync only.
+      // Legacy v1 docs: protected fields locked.
+      allow update: if isAdmin() ||
+                       isValidV2MemoryThemeUpdate(memoryId, request.resource.data) ||
+                       isValidLegacyV1MemoryUpdate();
 
-      // 6a. Internal Rules-Only Security Metadata (never client-accessible)
+      // 6a. Internal Rules-Only Security Metadata (never client-readable)
       match /_meta/{docId} {
-        allow read, write: if isAdmin();
+        allow read, create, delete: if isAdmin();
+        allow update: if isAdmin() || isValidMetaSecurityClientUpdate(memoryId, docId, request.resource.data);
       }
 
       // 6b. Write-Only Atomic Edit Proof Sessions
@@ -396,12 +535,13 @@ service cloud.firestore {
       match /vault/{vaultId} {
         allow list: if isAdmin();
         allow get: if isAdmin() || (isSignedIn() && isValidVaultId(vaultId) && memoryActive(memoryId));
-        allow create, delete: if isAdmin();
+        allow create: if isAdmin() || isValidVaultClientCreate(memoryId, vaultId, request.resource.data);
         allow update: if isAdmin() || isValidVaultClientUpdate(memoryId, vaultId);
+        allow delete: if isAdmin() || isValidVaultClientDelete(memoryId, vaultId);
 
         // 6d. Interactive Encrypted Live State (chat, quiz, presence, WebRTC)
         match /live/{docId} {
-          allow list, delete: if isAdmin();
+          allow list: if isAdmin();
           allow get: if isAdmin() || (
             isSignedIn() &&
             isValidVaultId(vaultId) &&
@@ -409,7 +549,9 @@ service cloud.firestore {
             memoryActive(memoryId) &&
             vaultExists(memoryId, vaultId)
           );
-          allow create, update: if isAdmin() || isValidLiveStateWrite(memoryId, vaultId, docId, request.resource.data);
+          allow create: if isAdmin() || isValidLiveStateCreate(memoryId, vaultId, docId, request.resource.data);
+          allow update: if isAdmin() || isValidLiveStateUpdate(memoryId, vaultId, docId, request.resource.data);
+          allow delete: if isAdmin() || isValidLiveStateDelete(memoryId, vaultId, docId);
         }
       }
 
@@ -417,7 +559,8 @@ service cloud.firestore {
       match /edit_vault/{editVaultId} {
         allow list: if isAdmin();
         allow get: if isAdmin() || (isSignedIn() && isValidVaultId(editVaultId) && memoryActive(memoryId));
-        allow create, update, delete: if isAdmin();
+        allow create, update: if isAdmin() || isValidEditVaultClientWrite(memoryId, editVaultId, request.resource.data);
+        allow delete: if isAdmin() || isValidEditVaultClientDelete(memoryId, editVaultId);
       }
     }
 

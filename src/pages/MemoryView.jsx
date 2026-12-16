@@ -1604,6 +1604,7 @@ const PasswordWall = ({ memoryData, onUnlock, isDarkMode }) => {
         let resolvedViewVaultId = null;
         let editToken = null;
         let vaultData = null;
+        let editVaultMeta = null;
 
         if (viewSnap.exists() && viewSnap.data()?.wrappedDek) {
           const { dek } = await decryptJson(viewSnap.data().wrappedDek, viewMat.kek);
@@ -1621,6 +1622,13 @@ const PasswordWall = ({ memoryData, onUnlock, isDarkMode }) => {
             editToken = unlockedEdit.editToken;
             const vSnap = await getDoc(doc(db, 'memories', memoryData.id, 'vault', resolvedViewVaultId));
             if (vSnap.exists()) vaultData = vSnap.data();
+            // Keep edit session metadata in memory
+            editVaultMeta = {
+              dekB64: unlockedEdit.dek,
+              editVaultId: editMat.vaultId,
+              currentPassword: unlockedEdit.password || '',
+              currentEditPassword: unlockedEdit.editPassword || cleanInput,
+            };
           }
         }
 
@@ -1642,6 +1650,7 @@ const PasswordWall = ({ memoryData, onUnlock, isDarkMode }) => {
               viewVaultId: resolvedViewVaultId,
               dekKey,
               editToken,
+              ...(editVaultMeta || {}),
             },
           });
           setChecking(false);
@@ -2304,8 +2313,12 @@ const MemoryView = ({ data, vaultSession = null, isDarkMode, onEditClick, onQuiz
                   onEditClick({
                       securityVersion: 2,
                       viewVaultId: unlocked.viewVaultId,
+                      editVaultId: editMat.vaultId,
                       dekKey,
+                      dekB64: unlocked.dek,
                       editToken: unlocked.editToken,
+                      currentPassword: unlocked.password || '',
+                      currentEditPassword: unlocked.editPassword || cleanInput,
                   });
                   return;
               }

@@ -459,14 +459,14 @@ const App = () => {
         <Suspense fallback={<LoadingScreen text="جاري التحميل" />}>
           <PasswordWall
             memoryData={memoryData}
-            onUnlock={(unlockedPayload) => {
-              if (unlockedPayload && unlockedPayload.mergedData) {
-                setMemoryData(unlockedPayload.mergedData);
-                setVaultSession(unlockedPayload.vaultSession || null);
-              }
-              markMemoryUnlockedInSession(memoryId);
-              setIsUnlocked(true);
-            }}
+          onUnlock={(unlockedPayload) => {
+            if (unlockedPayload && unlockedPayload.mergedData) {
+              setMemoryData(unlockedPayload.mergedData);
+              setVaultSession(unlockedPayload.vaultSession || null);
+            }
+            markMemoryUnlockedInSession(memoryId);
+            setIsUnlocked(true);
+          }}
             isDarkMode={isDarkMode}
           />
         </Suspense>
@@ -513,8 +513,11 @@ const App = () => {
             existingMemoryId={memoryId}
             vaultSession={vaultSession}
             onCancel={() => setClientEditing(false)}
-            onSave={(updatedMemoryData) => {
+            onSave={(updatedMemoryData, updatedVaultSession) => {
               setClientEditing(false);
+              if (updatedVaultSession) {
+                setVaultSession((prev) => ({ ...(prev || {}), ...updatedVaultSession }));
+              }
               if (updatedMemoryData) {
                 setMemoryData((prev) => ({ ...prev, ...updatedMemoryData }));
               } else {
